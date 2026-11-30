@@ -2,7 +2,7 @@
 
 [プロジェクトの概要](../../../../README.md)
 
-ネットワーク副作用コマンドを Erlang ターゲット上で実行する追加アダプターパッケージです。また、HTTP クライアントには Erlang の `httpc` を使用します。
+ネットワーク副作用コマンドを Erlang ターゲット上で実行する追加アダプターパッケージであり、HTTP クライアントには Erlang の `httpc` を使用します。
 
 コアパッケージ ( `necoherence` ) のバージョン 0.3.x と組み合わせて使用します。副作用状態の管理はコアパッケージで行い、本アダプターは呼び出し元から渡されたホストポート経由で通信を実行します。
 
@@ -27,7 +27,7 @@ pub fn ports() {
 - `semantic_signature_http.Binding`
 - 関数合成ランタイムが使用するネットワークオーナー
 
-### drive で試行を最後まで進める
+### `drive` による試行の完了
 
 関数 `drive` は、ランタイムの `start_composition` が返した最初の進行を受け取り、結果が確定するまで処理を進めます。戻り値は、成功なら `Ok(Driven)`、失敗なら `Error(DriveFailure)` です。
 
@@ -47,7 +47,7 @@ pub fn run(checked, providers) {
 }
 ```
 
-引数 `checked` と `providers` は、コアパッケージの手順で用意します。関数 `drive` の挙動は次のとおりです。
+引数 `checked` と `providers` は、コアパッケージの手順で用意します。関数 `drive` の挙動:
 
 - 送信の指示: `http_adapter.start_with_ports` の呼び出し
 - 観測の指示: 試行の queue プロセスからの通知による、観測が届くまでの待機
@@ -67,7 +67,7 @@ pub fn run(checked, providers) {
 
 原因が `DeadlineWaitUnavailable` の場合、`drive` は即座に制御を返します。このとき、記録は `retained` に入ります。
 
-### start と observe を自分で呼ぶ
+### `start` と `observe` の個別呼び出し
 
 通信処理を個別に制御する低水準関数も利用できます。
 
@@ -77,7 +77,7 @@ pub fn run(checked, providers) {
 - `close`: 実行コンテキストのクローズ
 - `release`: 取り出しを終えた試行の記録の破棄
 
-試行の進め方を自分で制御する場合の、コアパッケージの関数とアダプターの関数の呼び出し順は次のとおりです。
+試行の進め方を自分で制御する場合の、コアパッケージとアダプターの呼び出し順:
 
 1. 通信の指示の準備: `network.prepare`
 2. 送信の命令の作成: `network.send_command`
@@ -87,13 +87,13 @@ pub fn run(checked, providers) {
 6. 観測の反映と結果の確定: `network.observe`
 7. 取り出しを終えた試行の記録の破棄: `http_adapter.release`
 
-記録は `start` で作成され、`release` が破棄を認めるまで保持される仕組みです。取り出しを終えた試行は、次のように `release` に渡します。
+記録は `start` で作成され、`release` が破棄を認めるまで保持されます。取り出しを終えた試行は、次のように `release` に渡します。
 
 ```gleam
 let decision = http_adapter.release(state, execution)
 ```
 
-引数 `state` はコアパッケージが返した最新の状態です。また、`execution` は `start` が返した試行になります。ここで `release` が返す破棄の判定は次のとおりです。
+引数の `state` にはコアパッケージが返した最新の状態を、`execution` には開始時に返された試行を渡します。戻り値は、記録を破棄できるか保持し続けるかを表す判定値です。
 
 | 判定 | 意味 |
 | --- | --- |
@@ -143,7 +143,7 @@ pub type UnknownExecution {
 
 ## port と capability
 
-既定の port は `default_ports` が返します。各関数での port の扱い方を以下に示します。
+既定の port は `default_ports` が返します。各関数での port の扱い方:
 
 - `start`: 既定の port を使う開始
 - `start_with_ports`: port を渡す開始
@@ -154,7 +154,7 @@ pub type UnknownExecution {
 let ports = http_adapter.AdapterPorts(clock: my_clock, cancellation: my_cancellation)
 ```
 
-各 port の型定義は次のとおりです。
+各 port の型定義:
 
 ```gleam
 pub type MonotonicClockPort {
@@ -177,7 +177,7 @@ pub type AdapterPorts {
 }
 ```
 
-既定の port と capability の対応は次のとおりです。
+既定の port と capability の対応:
 
 | 項目 | 値 |
 | --- | --- |
@@ -196,7 +196,7 @@ pub type AdapterPorts {
 
 関数 `until` は、期限までの待機時間をミリ秒の `Some` で返します。値が `None` の場合は、clock が待機時間を返せないことを表します。
 
-関数 `start_with_ports` における検査の順序と、失敗時の原因は次のとおりです。
+関数 `start_with_ports` における検査の順序と、失敗時の原因:
 
 1. scheme の検査: `UnsupportedUriScheme`
 2. コアパッケージ入力の検査: `InvalidHostConfiguration` ( 設定の clock の capability が期限の capability と異なる入力を含みます )
@@ -205,7 +205,7 @@ pub type AdapterPorts {
 5. 要求の組み立て: `UnsupportedUriScheme` か `InvalidHostConfiguration`
 6. worker の開始: `ExecutionStartFailed`
 
-最初に失敗した検査で `StartFailed` が返ります。このとき失敗の段階は `Start`、効果は `Unknown` です。期限 clock の検査が失敗するのは次の場合です。
+最初に失敗した検査で `StartFailed` が返ります。このとき失敗の段階は `Start`、効果は `Unknown` です。期限 clock の検査は、次の条件で失敗します。
 
 - clock の capability が、期限の capability と異なる
 
@@ -213,7 +213,7 @@ pub type AdapterPorts {
 
 ## 期限、取り消し、close
 
-アダプターは、期限到達、clock の失敗、取り消しの結果、close のいずれの契機でも、観測を追加した時点で送信中の要求を止めます。観測の追加と、worker の結果を以後破棄する印を立てることと、worker への中断の通知は、queue プロセスが一つの message の処理として行います。その後に worker が得た結果は破棄されます。観測の一覧は次のとおりです。
+アダプターは、期限到達、clock の失敗、取り消しの結果、close のいずれの契機でも、観測を追加した時点で送信中の要求を止めます。観測の追加と、worker の結果を以後破棄する印を立てることと、worker への中断の通知は、queue プロセスが一つの message の処理として行います。その後に worker が得た結果は破棄されます。各契機の観測:
 
 | 契機 | 観測 |
 | --- | --- |
@@ -226,26 +226,24 @@ pub type AdapterPorts {
 | 取り消しの port の例外 | `FailureObservation` と `HostRuntimeFailure` |
 | close | `FailureObservation` と `HostClosed` |
 
-関数 `observe` は期限への到達を確かめます。期限に関わる観測 ( `DeadlineObservation` と clock の失敗 ) は、一つの試行で一度だけ返るのが仕様です。
+関数 `observe` は期限への到達を確かめます。期限に関わる観測 ( `DeadlineObservation` と clock の失敗 ) は、一つの試行で一度だけ返ります。
 
-失敗の段階について、取り消しの拒否、失敗の値、例外、close のいずれの場合も段階は `Cancel` です。これに対して clock の失敗の段階は `DeadlineStage` になります。効果の理由は期限が `DeadlineReason`、取り消しが `CancellationReason` です。なお、取り消しの port が拒否した場合、失敗の値を返した場合、例外を出した場合も、要求は止まり、応答は破棄されます。
+取り消しの port が拒否や失敗の値を返した場合や例外を出した場合にも、要求は止まり応答は破棄されます。失敗の段階は、取り消しの拒否、失敗の値、例外、close のいずれでも `Cancel`、clock の失敗では `DeadlineStage` です。効果の理由は、期限が `DeadlineReason`、取り消しが `CancellationReason` です。
 
-関数 `close` は、開始時に返された試行を引数に取り、待ち行列の先頭の観測か、未登録の handle に対する `UnknownExecution` を返します。閉じる対象は引数で渡された試行の送信中リクエストのみであり、他の試行とアダプターの動作は継続します。
+関数 `cancel` は、記録と命令の試行および handle が一致した場合に限り命令を受け付け、不一致の時は未登録の handle と同じ `UnknownExecution` を返します。さらに、命令の権限が取り消し機構の権限と一致する場合に限り要求を機構へ渡し、不一致の場合や設定の取り消し権限が空の場合は、取り消しの拒否の観測を返して要求を止めます。一方、関数 `close` は開始時に返された試行を引数に取り、その試行の送信中リクエストだけを閉じて他の試行とアダプターの動作を継続し、未登録の handle には `UnknownExecution` を返します。なお、`cancel` と `close` はいずれも記録の待ち行列の先頭にある観測を返すため、先に届いた応答があればその応答が先に返ります。
 
-関数 `cancel` は、記録と命令の試行および handle が一致した場合に限り、命令を受け付けます。不一致の場合は、未登録の handle と同じ `UnknownExecution` が返ります。命令が持つ権限が取り消し機構の権限と一致した場合に限り要求は機構へ渡され、不一致の場合と設定の取り消し権限が空の場合は、取り消しの拒否の観測が返って要求が止まります。なお、`cancel` と `close` は、記録の待ち行列の先頭にある観測を返します。先に届いた応答があれば、その応答が先に返る仕組みです。
-
-要求の終わりを決めるのは、期限、取り消し、close です。要求の中断には `cancel_request` を呼び出し、また `httpc` の要求の待機時間は無期限に設定しています。
+こうして送信中の要求は、期限、取り消し、または close のいずれかによって終了します。要求の中断には `cancel_request` を呼び出し、`httpc` の要求の待機時間は無期限に設定しています。
 
 ## 記録の寿命
 
-本パッケージ ( Gleam ) の記録は、試行ごとの queue プロセスであり、`start` ごとに記録を一つ作ります。記録が削除される契機は次のとおりです。
+Gleam 実装の記録は、試行ごとの queue プロセスであり、`start` ごとに記録を一つ作ります。記録が削除される契機:
 
 - `release` が `Dematerialize` を返した時
 - `release` が `Retain` を返した後、コアパッケージでその試行が終端に達しており、かつ worker が終わった時
 
 関数 `release` は記録の状態だけを進めます。要求自体は、アダプターが観測を追加した時点で止められています。要求を止めた後の観測は、止めた時に追加された一つが最後です。
 
-記録が削除された後の handle に対する応答を以下に示します。
+記録が削除された後の handle に対する応答:
 
 ```gleam
 http_adapter.observe(execution) // Error(UnknownExecution(handle))
@@ -255,7 +253,7 @@ http_adapter.close(execution) // Error(UnknownExecution(handle))
 
 進行の中で開始した試行以外の handle を観測する場合は、`ExecutionGone` が返ります。
 
-関数 `drive` は処理した試行に `release` を呼ぶため、結果が確定すれば記録は削除されています。試行を自分で進める場合は、`release` が破棄を認めるまで記録が残るのが仕様です。
+関数 `drive` は処理した試行に `release` を呼ぶため、結果が確定すれば記録は削除されています。試行を自分で進める場合は、`release` が破棄を認めるまで記録が残ります。
 
 ## 検査
 

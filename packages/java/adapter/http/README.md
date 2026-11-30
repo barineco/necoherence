@@ -2,7 +2,7 @@
 
 [プロジェクトの概要](../../../../README.md)
 
-ネットワーク副作用コマンドを Java で実行する追加アダプターパッケージです。また、HTTP クライアントには標準の `java.net.http.HttpClient` を使用します。
+ネットワーク副作用コマンドを Java で実行する追加アダプターパッケージであり、HTTP クライアントには標準の `java.net.http.HttpClient` を使用します。
 
 必要な環境:
 
@@ -15,7 +15,7 @@
 
 アプリケーションではクラスパスに両 JAR を追加し、`necoherence.network.JavaHttpAdapter` をインスタンス化して使用します。
 
-### drive で試行を最後まで進める
+### `drive` による試行の完了
 
 関数 `drive` は、コアパッケージの `SemanticExecution.start` が返した最初の進行を受け取り、結果が確定するまで処理を進めます。戻り値は、成功なら `DriveResult.Done`、失敗なら `DriveResult.Failed` です。
 
@@ -42,7 +42,7 @@ try (JavaHttpAdapter adapter = new JavaHttpAdapter()) {
 }
 ```
 
-引数 `admitted` と `providers` は、コアパッケージの手順で用意します。関数 `drive` の挙動は次のとおりです。
+引数 `admitted` と `providers` は、コアパッケージの手順で用意します。関数 `drive` の挙動:
 
 - 送信の指示: `adapter.start` の呼び出し
 - 観測の指示: worker からの通知による、観測が届くまでの待機
@@ -62,7 +62,7 @@ try (JavaHttpAdapter adapter = new JavaHttpAdapter()) {
 
 原因が `DeadlineWaitUnavailable` の場合、`drive` は即座に制御を返します。このとき、記録は `retained` に入ります。
 
-### start と observe を自分で呼ぶ
+### `start` と `observe` の個別呼び出し
 
 試行の進め方を自分で制御する場合、コアパッケージの関数とアダプターの関数は次の順に呼び出します。
 
@@ -80,7 +80,7 @@ try (JavaHttpAdapter adapter = new JavaHttpAdapter()) {
 var decision = adapter.release(state, started);
 ```
 
-引数 `state` はコアパッケージが返した最新の状態であり、`started` は開始の観測を反映した結果が持つ試行です。ここで `release` が返す破棄の判定は次のとおりです。
+引数の `state` にはコアパッケージが返した最新の状態を、`started` には開始の観測を反映した結果が持つ試行を渡します。戻り値は、記録を破棄できるか保持し続けるかを表す判定値です。
 
 | 判定 | 意味 |
 | --- | --- |
@@ -138,7 +138,7 @@ public sealed interface DriveResult {
 
 ## port と capability
 
-アダプターの作成には、既定の port を使う `new JavaHttpAdapter()` を呼び出します。各 port を受け取るコンストラクタは `necoherence.network` の内部宣言であり、そのインターフェースは次のとおりです。
+アダプターの作成には、既定の port を使う `new JavaHttpAdapter()` を呼び出します。各 port を受け取るコンストラクタは `necoherence.network` の内部宣言であり、下の二つのインターフェースを受け取ります。
 
 ```java
 interface MonotonicClockPort {
@@ -153,7 +153,7 @@ interface CancellationPort {
 }
 ```
 
-戻り値は `neco.quotient.Result` の値です。成功時は `Accepted`、失敗時は `Rejected` が値を保持します。
+時刻の観測と取り消し要求の戻り値には `neco.quotient.Result` を使います。成功時の値は `Accepted`、失敗時の値は `Rejected` です。
 
 - 失敗の値の型: コアパッケージの `NetworkEffect.HostFailure`
 - 取り消しの `request` の引数: handle だけ
@@ -161,7 +161,7 @@ interface CancellationPort {
 
 取り消しの命令が持つ capability と port の capability の照合は、アダプターが `request` を呼ぶ前に行います。
 
-既定の port と capability の対応は次のとおりです。
+既定の port と capability の対応:
 
 | 項目 | 値 |
 | --- | --- |
@@ -181,7 +181,7 @@ interface CancellationPort {
 
 メソッド `until` の戻り値は、期限までの待機時間を表す `Optional<Duration>` です。空の `Optional` は、clock が待機時間を返せないことを表します。なお、`until` の既定の実装は、空の `Optional` を返します。
 
-メソッド `start` における検査の順序と、失敗時の原因は次のとおりです。
+メソッド `start` における検査の順序と、失敗時の原因:
 
 1. アダプターの close 済みの検査: `HostClosed`
 2. scheme の検査: `UnsupportedUriScheme`
@@ -190,7 +190,7 @@ interface CancellationPort {
 5. 取り消し capability の検査: `InvalidHostConfiguration`
 6. worker の開始: `ExecutionStartFailed`
 
-最初に失敗した検査で、開始の失敗が返ります。このとき失敗の段階は `Start`、効果は `Unknown` です。期限 clock の検査が失敗するのは次の場合です。
+最初に失敗した検査で、開始の失敗が返ります。このとき失敗の段階は `Start`、効果は `Unknown` です。期限 clock の検査は、次の条件で失敗します。
 
 - clock の capability が、期限の capability と異なる
 
@@ -200,7 +200,7 @@ interface CancellationPort {
 
 アダプターは、期限到達、clock の失敗、取り消しの結果、close のいずれの契機でも、観測を追加した時点で送信中の要求を止めます。期限と取り消しの観測は、`observe` と `cancel` の戻り値として返ります。これに対して公開の `close` は値を返さず、観測は記録のキューに追加されます。また、close 後の `start` は `HostClosed` の開始失敗になり、その後に worker が得た結果は破棄されます。
 
-観測の一覧は次のとおりです。
+各契機の観測:
 
 | 契機 | 観測 |
 | --- | --- |
@@ -213,24 +213,24 @@ interface CancellationPort {
 | 取り消しの port の例外 | `FailureObservation` と `HostRuntimeFailure` |
 | アダプターの close | `FailureObservation` と `HostClosed` |
 
-メソッド `observe` は期限への到達を確かめます。期限に関わる観測 ( `DeadlineObservation` と clock の例外 ) は、一つの試行で一度だけ返るのが仕様です。
+メソッド `observe` は期限への到達を確かめます。期限に関わる観測 ( `DeadlineObservation` と clock の失敗の値・例外 ) は、一つの試行で一度だけ返ります。
 
-失敗の段階について、取り消しの拒否、例外、close のいずれの場合も段階は `Cancel` です。これに対して clock の例外の段階は `Deadline` になります。効果の理由は期限が `Deadline`、取り消しが `Cancellation` です。なお、取り消しの port が拒否した場合と例外を出した場合も、要求は止まり、応答は破棄されます。
+取り消しの port が拒否や失敗の値を返した場合や例外を出した場合にも、要求は止まり応答は破棄されます。失敗の段階は、取り消しの拒否、失敗の値、例外、close のいずれでも `Cancel`、clock の失敗の値と例外では `Deadline` です。効果の理由は、期限が `Deadline`、取り消しが `Cancellation` です。
 
-アダプターの `close` は、動いている試行ごとに `HostClosed` の観測を追加し、要求を中断します。また、取り消しの命令が持つ権限が取り消し機構の権限と一致した場合に限り、要求は機構へ渡されます。不一致の場合は取り消しの拒否と同じ観測が返り、要求が止まる仕組みです。ここで `cancel` は、記録の待ち行列の先頭の観測を返します。先に届いた応答があれば、その応答が先に返ります。
+アダプターの `close` は、動いている試行ごとに `HostClosed` の観測を追加して要求を中断します。一方、取り消しでは、命令の権限が取り消し機構の権限と一致する場合に限り要求が機構へ渡され、不一致の場合は取り消しの拒否と同じ観測が返って要求が止まります。なお、`cancel` は記録の待ち行列の先頭の観測を返すため、先に届いた応答があればその応答が先に返ります。
 
-要求の終わりを決めるのは、期限、取り消し、close です。要求を中断する際は、`HttpClient` の送信中の交換を取り消す仕組みです。
+こうして送信中の要求は、期限、取り消し、または close のいずれかによって終了します。要求を中断する際は、`HttpClient` の送信中の交換を取り消します。
 
 ## 記録の寿命
 
-アダプターは `start` ごとに記録を一つ作ります。記録が削除される契機は次のとおりです。
+アダプターは `start` ごとに記録を一つ作ります。記録が削除される契機:
 
 - `release` が `Dematerialize` を返した時
 - `release` が `Retain` を返した後、コアパッケージでその試行が終端に達しており、かつ worker が終わった時
 
 メソッド `release` は記録の状態だけを進めます。要求自体は、アダプターが観測を追加した時点で止められています。要求を止めた後の観測は、止めた時に追加された一つが最後です。
 
-記録が削除された後の handle に対する応答を以下に示します。
+記録が削除された後の handle に対する応答:
 
 ```java
 adapter.observe(started); // PollResult.Closed
@@ -239,7 +239,7 @@ adapter.cancel(command);  // PollResult.Closed
 
 未開始の handle に対しても、同じ応答が返ります。
 
-関数 `drive` は処理した試行に `release` を呼ぶため、結果が確定すれば記録は削除されています。試行を自分で進める場合は、`release` が破棄を認めるまで記録が残るのが仕様です。
+関数 `drive` は処理した試行に `release` を呼ぶため、結果が確定すれば記録は削除されています。試行を自分で進める場合は、`release` が破棄を認めるまで記録が残ります。
 
 ## テスト
 

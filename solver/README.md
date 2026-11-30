@@ -15,7 +15,7 @@
 
 ## 導入
 
-各実装のうち Rust の crate は、`Cargo.toml` の `[dependencies]` に追加します。動作には Rust 1.88 以降が必要です。
+Rust の crate は、`Cargo.toml` の `[dependencies]` に追加します。Rust 1.88 以降で動作します。
 
 ```toml
 [dependencies]

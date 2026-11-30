@@ -1,12 +1,12 @@
 # necoherence-generator
 
-本パッケージは、入力の JSON に含まれる `basis` を期待値と照合し、コードを生成する crate です。
+入力 JSON の `basis` を期待値と照合し、コードを生成する crate です。
 
 入力の JSON と期待する `basis` の形は [../README.md](../README.md) に記載されています。
 
 ## 導入
 
-本ツールは Rust 1.88 以降で動作し、コマンド `necoherence-generate` は `cargo install` で導入します。
+Rust 1.88 以降で動作し、コマンド `necoherence-generate` は `cargo install` で導入します。
 
 ```sh
 cargo install necoherence-generator

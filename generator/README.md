@@ -9,7 +9,7 @@
 | `generator/rust` | Rust | Rust, Python, TypeScript, Java, Gleam |
 | `generator/lean` | Lean | Lean |
 
-継続的インテグレーション ( CI ) では、同じ JSON を二つの実装に渡し、照合の結果が一致することを確かめます。
+CI では、同じ JSON を二つの実装に渡し、照合の結果が一致することを確かめます。
 
 ## 入力
 
@@ -52,9 +52,9 @@
 
 ## 使い方
 
-言語ごとの CLI とライブラリについて、Rust の実装は [rust/README.md](rust/README.md) を参照してください。
+Rust 実装の CLI とライブラリについては、[rust/README.md](rust/README.md) を参照してください。
 
-また、Lean の実装を使う場合は、`generator/lean` のディレクトリで次のコマンドを実行します。
+Lean 実装を使う場合は、`generator/lean` のディレクトリで次のコマンドを実行します。
 
 ```bash
 lake build semantic_generation
