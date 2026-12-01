@@ -49,6 +49,11 @@ impl Emitter {
             );
         } else {
             self.reserve(&format!("{name}HttpBinding"))?;
+            self.reserve(&format!("{name}Preparation"))?;
+            self.reserve(&format!("{name}Ready"))?;
+            self.reserve(&format!("{name}Completed"))?;
+            self.reserve(&format!("{name}Binding"))?;
+            self.reserve(&format!("{name}Decoder"))?;
             self.provider_preparation(&name, &format!("{name}Input"), &format!("{name}Outcome"));
             line(
                 &mut self.out,
@@ -162,6 +167,7 @@ impl Emitter {
             let shape = field(&definition, "shape")?.clone();
             match tag(&shape)? {
                 "Symbol" => {
+                    self.reserve(&format!("{name}Symbol"))?;
                     let symbol = text(&shape, "value")?;
                     line(
                         &mut self.out,
@@ -190,6 +196,7 @@ impl Emitter {
         for outcome in &outcomes {
             variants.push(format!("{name}{}", prefix(text(outcome, "id")?)));
         }
+        self.reserve(&format!("{name}Outcome"))?;
         line(
             &mut self.out,
             &format!(
@@ -212,6 +219,10 @@ impl Emitter {
             )?;
         }
         if tag(field(operation, "effect")?)? == "HttpRequestResponse" {
+            self.reserve(&format!("{name}Preparation"))?;
+            self.reserve(&format!("{name}Ready"))?;
+            self.reserve(&format!("{name}Completed"))?;
+            self.reserve(&format!("{name}Binding"))?;
             self.provider_preparation(
                 name,
                 &format!("{name}OperationInput"),

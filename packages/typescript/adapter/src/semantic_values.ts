@@ -475,7 +475,7 @@ export function deepFreeze<T>(value: T): T {
   const pending: unknown[] = [value];
   while (pending.length > 0) {
     const item = pending.pop();
-    if (item !== null && typeof item === "object" && !Object.isFrozen(item)) {
+    if (item !== null && typeof item === "object" && !ArrayBuffer.isView(item) && !Object.isFrozen(item)) {
       for (const child of Object.values(item)) pending.push(child);
       Object.freeze(item);
     }

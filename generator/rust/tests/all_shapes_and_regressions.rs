@@ -1,0 +1,796 @@
+// SPDX-FileCopyrightText: 2026 barineco
+// SPDX-License-Identifier: AGPL-3.0-only
+
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+
+use necoherence::semantic_exchange::encode_signature_generation;
+use necoherence::semantic_types::*;
+use necoherence::signature_admission::assemble_signature_generation;
+use necoherence::type_signatures::*;
+use necoherence_generator::renderer::{render_signature_exchange_for, JavaTarget, Target};
+
+fn sample_source() -> SourceIdentity {
+    SourceIdentity {
+        repository: "regression".into(),
+        revision: "1".into(),
+        path: "shapes".into(),
+        content_digest: "0".repeat(64),
+    }
+}
+
+fn rich_profile() -> ValueSemanticProfile {
+    let reference = ProfileRef {
+        identity: "regression-profile".into(),
+        revision: "1".into(),
+        content_digest: "0".repeat(64),
+    };
+    ValueSemanticProfile {
+        reference: reference.clone(),
+        source_refs: vec![],
+        integer_domains: vec![
+            IntegerDomainBinding {
+                name: "integer".into(),
+                reference: reference.clone(),
+                range: IntegerDomain::Inclusive {
+                    minimum: (-1_000_000).into(),
+                    maximum: 1_000_000.into(),
+                },
+                forms: vec![IntegerForm::Number, IntegerForm::DecimalString],
+            },
+            IntegerDomainBinding {
+                name: "decimal_only".into(),
+                reference: reference.clone(),
+                range: IntegerDomain::Inclusive {
+                    minimum: 0.into(),
+                    maximum: 100.into(),
+                },
+                forms: vec![IntegerForm::IntegralDecimal],
+            },
+            IntegerDomainBinding {
+                name: "string_only".into(),
+                reference: reference.clone(),
+                range: IntegerDomain::Inclusive {
+                    minimum: 0.into(),
+                    maximum: 100.into(),
+                },
+                forms: vec![IntegerForm::DecimalString],
+            },
+        ],
+        default_integer_domain: "integer".into(),
+        numbers: NumberModel { decimals: true },
+        grapheme_rules: None,
+        format_bindings: vec![],
+        wrappers: vec![
+            Wrapper {
+                name: "bytes_wrap".into(),
+                key: "$bytes".into(),
+                payload: WrapperPayload::Bytes,
+            },
+            Wrapper {
+                name: "link_wrap".into(),
+                key: "$link".into(),
+                payload: WrapperPayload::Text { format: None },
+            },
+        ],
+        tag: Some(TagModel {
+            key: "$type".into(),
+            format: None,
+            sealed: vec![SealedForm {
+                tag: "blob".into(),
+                fields: vec![
+                    SealedField {
+                        key: "ref".into(),
+                        required: true,
+                        leaf: SealedLeaf::String(StringSpec {
+                            format: None,
+                            lengths: vec![],
+                            wrapper: Some("link_wrap".into()),
+                            const_value: None,
+                            enum_values: None,
+                            examples: vec![],
+                            default_value: None,
+                        }),
+                    },
+                    SealedField {
+                        key: "mimeType".into(),
+                        required: true,
+                        leaf: SealedLeaf::String(StringSpec {
+                            format: None,
+                            lengths: vec![],
+                            wrapper: None,
+                            const_value: None,
+                            enum_values: None,
+                            examples: vec![],
+                            default_value: None,
+                        }),
+                    },
+                    SealedField {
+                        key: "size".into(),
+                        required: false,
+                        leaf: SealedLeaf::Integer(IntegerSpec {
+                            domain: Some("integer".into()),
+                            minimum: Some(0.into()),
+                            maximum: None,
+                            const_value: None,
+                            enum_values: None,
+                            default_value: None,
+                        }),
+                    },
+                ],
+                extras: SealedExtras::Any,
+            }],
+        }),
+        bytes_policy: Some(BytesPolicy {
+            reference,
+            padding_optional: true,
+            alphabet: BytesAlphabet::UrlSafe,
+            strict_pad_bits: true,
+            wrapper: Some("bytes_wrap".into()),
+        }),
+    }
+}
+
+fn plain_string_spec(default_value: Option<&str>) -> StringSpec {
+    StringSpec {
+        format: None,
+        lengths: vec![],
+        wrapper: None,
+        const_value: None,
+        enum_values: None,
+        examples: vec![],
+        default_value: default_value.map(str::to_owned),
+    }
+}
+
+fn port(id: &str, ty: &str, required: bool, nullable: bool) -> SignaturePort {
+    SignaturePort {
+        id: id.into(),
+        contract: SignatureSlot {
+            type_id: ty.into(),
+            required,
+            nullable,
+        },
+    }
+}
+
+fn rich_all_shapes_library() -> (TypeSignatureLibrary, Vec<SignatureEntrypoint>) {
+    let source = sample_source();
+    let origin = Origin {
+        source: source.clone(),
+        locator: vec!["op".into()],
+    };
+    let library = TypeSignatureLibrary {
+        schema: "ncoh-type-signatures@1".into(),
+        identity: "regression.all.shapes".into(),
+        revision: "1".into(),
+        profile: rich_profile(),
+        sources: vec![source],
+        provenance: vec![],
+        groups: vec![],
+        annotations: vec![],
+        nodes: vec![
+            TypeNodeInput {
+                id: "unit_val".into(),
+                shape: Shape::Unit,
+            },
+            TypeNodeInput {
+                id: "never_val".into(),
+                shape: Shape::Never,
+            },
+            TypeNodeInput {
+                id: "unknown_val".into(),
+                shape: Shape::Unknown(UnknownKind::Any),
+            },
+            TypeNodeInput {
+                id: "bool_val".into(),
+                shape: Shape::Boolean(BooleanSpec {
+                    const_value: None,
+                    default_value: Some(true),
+                }),
+            },
+            TypeNodeInput {
+                id: "int_std".into(),
+                shape: Shape::Integer(IntegerSpec {
+                    domain: Some("integer".into()),
+                    minimum: None,
+                    maximum: None,
+                    const_value: None,
+                    enum_values: None,
+                    default_value: Some(7.into()),
+                }),
+            },
+            TypeNodeInput {
+                id: "int_dec".into(),
+                shape: Shape::Integer(IntegerSpec {
+                    domain: Some("decimal_only".into()),
+                    minimum: None,
+                    maximum: None,
+                    const_value: None,
+                    enum_values: None,
+                    default_value: None,
+                }),
+            },
+            TypeNodeInput {
+                id: "int_str".into(),
+                shape: Shape::Integer(IntegerSpec {
+                    domain: Some("string_only".into()),
+                    minimum: None,
+                    maximum: None,
+                    const_value: None,
+                    enum_values: None,
+                    default_value: None,
+                }),
+            },
+            TypeNodeInput {
+                id: "dec_val".into(),
+                shape: Shape::Decimal(DecimalSpec {
+                    minimum: None,
+                    maximum: None,
+                }),
+            },
+            TypeNodeInput {
+                id: "str_plain".into(),
+                shape: Shape::String(plain_string_spec(Some("hi"))),
+            },
+            TypeNodeInput {
+                id: "str_wrapped".into(),
+                shape: Shape::String(StringSpec {
+                    wrapper: Some("link_wrap".into()),
+                    ..plain_string_spec(None)
+                }),
+            },
+            TypeNodeInput {
+                id: "bytes_val".into(),
+                shape: Shape::Bytes(LengthSpec {
+                    minimum: None,
+                    maximum: None,
+                }),
+            },
+            TypeNodeInput {
+                id: "raw_body_val".into(),
+                shape: Shape::RawBody {
+                    encoding: "application/octet-stream".into(),
+                },
+            },
+            TypeNodeInput {
+                id: "sealed_blob".into(),
+                shape: Shape::Sealed {
+                    tag: "blob".into(),
+                    refinements: vec![],
+                },
+            },
+            TypeNodeInput {
+                id: "alias_bytes".into(),
+                shape: Shape::Alias {
+                    target: "bytes_val".into(),
+                },
+            },
+            TypeNodeInput {
+                id: "alias_product".into(),
+                shape: Shape::Alias {
+                    target: "product_reject".into(),
+                },
+            },
+            TypeNodeInput {
+                id: "arr_nonnull".into(),
+                shape: Shape::Array(SignatureArray {
+                    item: SignatureElementContract {
+                        type_id: "product_reject".into(),
+                        nullable: false,
+                    },
+                    minimum: None,
+                    maximum: None,
+                }),
+            },
+            TypeNodeInput {
+                id: "arr_nullable".into(),
+                shape: Shape::Array(SignatureArray {
+                    item: SignatureElementContract {
+                        type_id: "str_plain".into(),
+                        nullable: true,
+                    },
+                    minimum: None,
+                    maximum: None,
+                }),
+            },
+            TypeNodeInput {
+                id: "product_reject".into(),
+                shape: Shape::Product(SignatureProduct {
+                    fields: vec![
+                        SignatureField {
+                            wire_name: "$type".into(),
+                            slot: SignatureSlot {
+                                type_id: "str_plain".into(),
+                                required: false,
+                                nullable: false,
+                            },
+                        },
+                        SignatureField {
+                            wire_name: "text".into(),
+                            slot: SignatureSlot {
+                                type_id: "str_plain".into(),
+                                required: true,
+                                nullable: false,
+                            },
+                        },
+                        SignatureField {
+                            wire_name: "raw".into(),
+                            slot: SignatureSlot {
+                                type_id: "raw_body_val".into(),
+                                required: false,
+                                nullable: false,
+                            },
+                        },
+                        SignatureField {
+                            wire_name: "link".into(),
+                            slot: SignatureSlot {
+                                type_id: "str_wrapped".into(),
+                                required: false,
+                                nullable: false,
+                            },
+                        },
+                        SignatureField {
+                            wire_name: "count".into(),
+                            slot: SignatureSlot {
+                                type_id: "int_str".into(),
+                                required: false,
+                                nullable: false,
+                            },
+                        },
+                        SignatureField {
+                            wire_name: "blob".into(),
+                            slot: SignatureSlot {
+                                type_id: "sealed_blob".into(),
+                                required: false,
+                                nullable: false,
+                            },
+                        },
+                        SignatureField {
+                            wire_name: "tags".into(),
+                            slot: SignatureSlot {
+                                type_id: "arr_nullable".into(),
+                                required: false,
+                                nullable: false,
+                            },
+                        },
+                        SignatureField {
+                            wire_name: "extras".into(),
+                            slot: SignatureSlot {
+                                type_id: "str_plain".into(),
+                                required: false,
+                                nullable: false,
+                            },
+                        },
+                    ],
+                    extras: SignatureExtraMembers::Reject,
+                }),
+            },
+            TypeNodeInput {
+                id: "product_reject_plain".into(),
+                shape: Shape::Product(SignatureProduct {
+                    fields: vec![SignatureField {
+                        wire_name: "label".into(),
+                        slot: SignatureSlot {
+                            type_id: "str_plain".into(),
+                            required: true,
+                            nullable: false,
+                        },
+                    }],
+                    extras: SignatureExtraMembers::Reject,
+                }),
+            },
+            TypeNodeInput {
+                id: "product_allow".into(),
+                shape: Shape::Product(SignatureProduct {
+                    fields: vec![
+                        SignatureField {
+                            wire_name: "name".into(),
+                            slot: SignatureSlot {
+                                type_id: "str_plain".into(),
+                                required: true,
+                                nullable: false,
+                            },
+                        },
+                        SignatureField {
+                            wire_name: "extras".into(),
+                            slot: SignatureSlot {
+                                type_id: "str_plain".into(),
+                                required: false,
+                                nullable: false,
+                            },
+                        },
+                    ],
+                    extras: SignatureExtraMembers::Allow {
+                        key_format: None,
+                        value: SignatureElementContract {
+                            type_id: "bytes_val".into(),
+                            nullable: true,
+                        },
+                    },
+                }),
+            },
+            TypeNodeInput {
+                id: "union_internal".into(),
+                shape: Shape::TaggedUnion(SignatureUnion {
+                    branches: vec![
+                        SignatureUnionBranch {
+                            target: "product_reject".into(),
+                            wire_tag: "example.item.a".into(),
+                            selector: BranchSelector::InternalTag,
+                        },
+                        SignatureUnionBranch {
+                            target: "sealed_blob".into(),
+                            wire_tag: "blob".into(),
+                            selector: BranchSelector::InternalTag,
+                        },
+                    ],
+                }),
+            },
+            TypeNodeInput {
+                id: "union_nonobj".into(),
+                shape: Shape::TaggedUnion(SignatureUnion {
+                    branches: vec![
+                        SignatureUnionBranch {
+                            target: "str_plain".into(),
+                            wire_tag: "str".into(),
+                            selector: BranchSelector::Kind(ValueKind::String),
+                        },
+                        SignatureUnionBranch {
+                            target: "int_std".into(),
+                            wire_tag: "num".into(),
+                            selector: BranchSelector::Kind(ValueKind::Number),
+                        },
+                        SignatureUnionBranch {
+                            target: "bool_val".into(),
+                            wire_tag: "other".into(),
+                            selector: BranchSelector::Otherwise,
+                        },
+                    ],
+                }),
+            },
+            TypeNodeInput {
+                id: "union_empty".into(),
+                shape: Shape::TaggedUnion(SignatureUnion { branches: vec![] }),
+            },
+        ],
+        definitions: vec![
+            DefinitionInput {
+                id: "def_product".into(),
+                wire_identity: "ProductDef".into(),
+                shape: SignatureDefinitionShape::Value("product_reject".into()),
+            },
+            DefinitionInput {
+                id: "def_allow".into(),
+                wire_identity: "AllowDef".into(),
+                shape: SignatureDefinitionShape::Value("product_allow".into()),
+            },
+            DefinitionInput {
+                id: "def_union".into(),
+                wire_identity: "UnionDef".into(),
+                shape: SignatureDefinitionShape::Value("union_internal".into()),
+            },
+            DefinitionInput {
+                id: "def_nonobj".into(),
+                wire_identity: "NonObjUnionDef".into(),
+                shape: SignatureDefinitionShape::Value("union_nonobj".into()),
+            },
+            DefinitionInput {
+                id: "def_empty".into(),
+                wire_identity: "EmptyUnionDef".into(),
+                shape: SignatureDefinitionShape::Value("union_empty".into()),
+            },
+            DefinitionInput {
+                id: "def_symbol".into(),
+                wire_identity: "MarkerSymbol".into(),
+                shape: SignatureDefinitionShape::Symbol("regression.marker".into()),
+            },
+            DefinitionInput {
+                id: "def_data_op".into(),
+                wire_identity: "DataOperation".into(),
+                shape: SignatureDefinitionShape::Operation(OperationContract {
+                    effect: EffectPoint::DataOnly,
+                    inputs: vec![
+                        port("context", "product_reject", true, false),
+                        port("input", "unit_val", true, false),
+                    ],
+                    outcomes: vec![SignatureOutcome {
+                        id: "ok".into(),
+                        form: OutcomeForm::Success,
+                        cause: OutcomeCause::ValueContract {
+                            origin: origin.clone(),
+                        },
+                        value_ports: vec![port("output", "union_internal", true, false)],
+                        produced_resources: vec![],
+                    }],
+                }),
+            },
+            DefinitionInput {
+                id: "def_http_op".into(),
+                wire_identity: "HttpOperation".into(),
+                shape: SignatureDefinitionShape::Operation(OperationContract {
+                    effect: EffectPoint::HttpRequestResponse,
+                    inputs: vec![port("context", "product_reject", true, false)],
+                    outcomes: vec![
+                        SignatureOutcome {
+                            id: "ok".into(),
+                            form: OutcomeForm::Success,
+                            cause: OutcomeCause::ValueContract {
+                                origin: origin.clone(),
+                            },
+                            value_ports: vec![port("output", "raw_body_val", true, false)],
+                            produced_resources: vec![],
+                        },
+                        SignatureOutcome {
+                            id: "refused".into(),
+                            form: OutcomeForm::DeclaredFailure,
+                            cause: OutcomeCause::ExternalCondition {
+                                specification: origin,
+                            },
+                            value_ports: vec![port("reason", "unit_val", true, false)],
+                            produced_resources: vec![],
+                        },
+                    ],
+                }),
+            },
+        ],
+    };
+    let entrypoints = vec![
+        SignatureEntrypoint {
+            identity: "product".into(),
+            definition: "def_product".into(),
+        },
+        SignatureEntrypoint {
+            identity: "product_duplicate".into(),
+            definition: "def_product".into(),
+        },
+        SignatureEntrypoint {
+            identity: "allow".into(),
+            definition: "def_allow".into(),
+        },
+        SignatureEntrypoint {
+            identity: "union".into(),
+            definition: "def_union".into(),
+        },
+        SignatureEntrypoint {
+            identity: "nonobj_union".into(),
+            definition: "def_nonobj".into(),
+        },
+        SignatureEntrypoint {
+            identity: "empty_union".into(),
+            definition: "def_empty".into(),
+        },
+        SignatureEntrypoint {
+            identity: "symbol".into(),
+            definition: "def_symbol".into(),
+        },
+        SignatureEntrypoint {
+            identity: "data_op".into(),
+            definition: "def_data_op".into(),
+        },
+        SignatureEntrypoint {
+            identity: "http_op".into(),
+            definition: "def_http_op".into(),
+        },
+    ];
+    (library, entrypoints)
+}
+
+fn adversarial_identifiers_library() -> (TypeSignatureLibrary, Vec<SignatureEntrypoint>) {
+    let source = sample_source();
+    let library = TypeSignatureLibrary {
+        schema: "ncoh-type-signatures@1".into(),
+        identity: "regression.adversarial".into(),
+        revision: "1".into(),
+        profile: rich_profile(),
+        sources: vec![source],
+        provenance: vec![],
+        groups: vec![],
+        annotations: vec![],
+        nodes: vec![
+            TypeNodeInput {
+                id: "type".into(),
+                shape: Shape::String(plain_string_spec(None)),
+            },
+            TypeNodeInput {
+                id: "Initialized".into(),
+                shape: Shape::String(plain_string_spec(None)),
+            },
+            TypeNodeInput {
+                id: "Codec".into(),
+                shape: Shape::Product(SignatureProduct {
+                    fields: vec![
+                        "$type", "result", "fields", "KNOWN", "toString", "getClass", "hashCode",
+                        "notify", "wait", "extras", "a-b", "a_b", "valueOf",
+                    ]
+                    .into_iter()
+                    .map(|wire_name| SignatureField {
+                        wire_name: wire_name.into(),
+                        slot: SignatureSlot {
+                            type_id: "type".into(),
+                            required: false,
+                            nullable: false,
+                        },
+                    })
+                    .collect(),
+                    extras: SignatureExtraMembers::Allow {
+                        key_format: None,
+                        value: SignatureElementContract {
+                            type_id: "Initialized".into(),
+                            nullable: false,
+                        },
+                    },
+                }),
+            },
+            TypeNodeInput {
+                id: "CollidingUnion".into(),
+                shape: Shape::TaggedUnion(SignatureUnion {
+                    branches: vec![
+                        SignatureUnionBranch {
+                            target: "Codec".into(),
+                            wire_tag: "a-b".into(),
+                            selector: BranchSelector::InternalTag,
+                        },
+                        SignatureUnionBranch {
+                            target: "Codec".into(),
+                            wire_tag: "a_b".into(),
+                            selector: BranchSelector::InternalTag,
+                        },
+                    ],
+                }),
+            },
+        ],
+        definitions: vec![DefinitionInput {
+            id: "codec_def".into(),
+            wire_identity: "Decoder".into(),
+            shape: SignatureDefinitionShape::Value("CollidingUnion".into()),
+        }],
+    };
+    let entrypoints = vec![SignatureEntrypoint {
+        identity: "entry".into(),
+        definition: "codec_def".into(),
+    }];
+    (library, entrypoints)
+}
+
+#[test]
+fn all_five_targets_render_all_shapes_and_edge_cases() {
+    let (library, entrypoints) = rich_all_shapes_library();
+    let input = assemble_signature_generation(library, None, entrypoints).unwrap();
+    let expected = ExpectedSignatureBasis::of_input(&input);
+    let exchange = encode_signature_generation(&input).unwrap();
+
+    for target in [
+        Target::Rust,
+        Target::Python,
+        Target::TypeScript {
+            runtime_module: "necoherence".into(),
+        },
+        Target::Java(JavaTarget {
+            package_name: "regression".into(),
+            class_name: "AllShapes".into(),
+        }),
+        Target::Gleam,
+    ] {
+        let rendered = render_signature_exchange_for(&target, &expected, &exchange).unwrap_or_else(
+            |failure| panic!("{target:?} failed to render all shapes: {failure:?}"),
+        );
+        assert!(!rendered.is_empty(), "{target:?} rendered empty source");
+
+        match target {
+            Target::Rust => {
+                assert!(
+                    rendered.contains("fn read_index()->Option<usize>{Some("),
+                    "Rust renderer must emit read_index() on non-alias shapes"
+                );
+                assert!(
+                    rendered.contains("members.retain(|member|member.0!=\"$type\");"),
+                    "Rust Product Reject must tolerate profile.tag.key"
+                );
+                assert!(
+                    rendered.contains("pub field_extras:"),
+                    "Rust Product with Allow extras must escape wire field named extras"
+                );
+            }
+            Target::Java(_) => {
+                assert!(
+                    !rendered.contains("new RawBody("),
+                    "Java renderer must not emit nonexistent RawBody constructor"
+                );
+                assert!(
+                    !rendered.contains("permits  {"),
+                    "Java renderer must not emit invalid empty permits list"
+                );
+                assert!(
+                    rendered.contains("List<Nullable<"),
+                    "Java renderer must wrap nullable array elements in Nullable<T>"
+                );
+            }
+            Target::Python => {
+                assert!(
+                    rendered.contains("base64.urlsafe_b64encode"),
+                    "Python renderer must honor UrlSafe bytes alphabet"
+                );
+                assert!(
+                    rendered.contains("withMember('$type', 'example.item.a'"),
+                    "Python TaggedUnion encode must attach InternalTag member"
+                );
+                assert!(
+                    !rendered.contains("def prepare_D_def_data_op_"),
+                    "Python renderer must not emit HTTP prepare_ helper for DataOnly operation"
+                );
+                assert!(
+                    rendered.contains("= Uninhabited"),
+                    "Python renderer must emit valid Uninhabited alias for empty TaggedUnion"
+                );
+            }
+            Target::TypeScript { .. } => {
+                assert!(
+                    rendered.contains("Object.hasOwn(record, field.wire_name)"),
+                    "TypeScript Product encodeCarrier must use Object.hasOwn"
+                );
+                assert!(
+                    rendered.contains("\"Integer\" | \"String\""),
+                    "TypeScript Integer library_type must match multi-form domain"
+                );
+            }
+            Target::Gleam => {
+                assert!(
+                    rendered.contains("import gleam/string"),
+                    "Gleam renderer must import gleam/string when UrlSafe bytes are rendered"
+                );
+                assert!(
+                    rendered.contains("List(Option("),
+                    "Gleam renderer must emit List(Option(T)) for nullable array items"
+                );
+                assert!(
+                    rendered.contains("field_extras: types.SlotValue("),
+                    "Gleam Product must escape wire field named extras"
+                );
+                assert!(
+                    rendered.contains("use port_context <-"),
+                    "Gleam Operation ports must not shadow context/input/output"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn adversarial_identifiers_render_cleanly_on_non_collision_rejecting_targets() {
+    let (library, entrypoints) = adversarial_identifiers_library();
+    let input = assemble_signature_generation(library, None, entrypoints).unwrap();
+    let expected = ExpectedSignatureBasis::of_input(&input);
+    let exchange = encode_signature_generation(&input).unwrap();
+
+    for target in [
+        Target::Rust,
+        Target::Python,
+        Target::TypeScript {
+            runtime_module: "necoherence".into(),
+        },
+        Target::Java(JavaTarget {
+            package_name: "regression".into(),
+            class_name: "Adversarial".into(),
+        }),
+    ] {
+        let rendered = render_signature_exchange_for(&target, &expected, &exchange)
+            .unwrap_or_else(|failure| panic!("{target:?} failed adversarial render: {failure:?}"));
+        assert!(!rendered.is_empty());
+        if matches!(target, Target::Rust) {
+            assert!(
+                rendered.contains("pub struct Type_type("),
+                "Rust renderer must escape Rust keyword type names"
+            );
+        }
+        if matches!(target, Target::Java(_)) {
+            assert!(
+                !rendered.contains("public final class Initialized "),
+                "Java renderer must avoid colliding with reserved Initialized class"
+            );
+            assert!(
+                !rendered.contains("public static final Set<String> KNOWN"),
+                "Java Product KNOWN set must stay internal (private)"
+            );
+        }
+    }
+}

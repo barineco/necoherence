@@ -3,9 +3,11 @@
 
 use super::syntax::{identifier, json_literal, python_bool, text_literal};
 use super::{
-    field, invalid, list, lookup, nullable, required, tag, text, type_id, Emitter, Result,
+    field, invalid, list, lookup, nullable, required, tag, text, type_id, unique_attribute,
+    Emitter, Result,
 };
 use serde_json::{json, Value};
+use std::collections::HashSet;
 
 const SLOT_HELPERS: &[&str] = &[
     "def _decode_slot(value, decoder, required, nullable, value_failure):",
@@ -463,9 +465,10 @@ impl Emitter<'_> {
         self.push("@dataclass(frozen=True, slots=True, kw_only=True)");
         self.push(format!("class {name}:"));
         let mut fields = Vec::new();
+        let mut used = HashSet::new();
         for port in ports {
             let port_id = text(port, "id")?;
-            let attribute = identifier(port_id);
+            let attribute = unique_attribute(&mut used, identifier(port_id));
             let default = if required(field(port, "contract")?)? {
                 ""
             } else {
@@ -482,8 +485,7 @@ impl Emitter<'_> {
         if ports.is_empty() {
             self.push("        pass");
         }
-        for port in ports {
-            let attribute = identifier(text(port, "id")?);
+        for (port, (_, attribute)) in ports.iter().zip(&fields) {
             let contract = field(port, "contract")?;
             let identity = type_id(contract)?;
             let encoder = self.child_function(identity, "encode_")?;

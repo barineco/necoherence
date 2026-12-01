@@ -759,7 +759,7 @@ fn describe_pair(
             Ok(row(InclusionRule::IntegerIntersection, vec![]))
         }
         (TypeShape::String(source_spec), TypeShape::String(destination_spec))
-            if string_rule_check(source_spec, destination_spec) =>
+            if string_rule_check(graph, source_spec, destination_spec) =>
         {
             Ok(row(InclusionRule::StringConditions, vec![]))
         }
@@ -969,27 +969,139 @@ pub fn check_assignable_with_empty(
     if !matches!(&structural, CompatibilityDecision::Unknown(_)) {
         return structural;
     }
-    let prepared =
-        inclusion_samples_with(validator, &source.type_ref, &destination.type_ref, bounds);
-    let samples = (!source.required)
-        .then_some(SlotValue::Absent)
-        .into_iter()
-        .chain(source.nullable.then_some(SlotValue::Null))
-        .chain(prepared.values.into_iter().map(SlotValue::Present));
-    for value in samples {
-        let Some(destination_failure) = destination_rejection(validator, destination, &value)
-        else {
-            continue;
-        };
+    let try_counterexample = |validator: &mut PreparedValidator<'_>, value: SlotValue| {
+        let destination_failure = destination_rejection(validator, destination, &value)?;
         let certificate = CounterexampleCertificate {
-            basis: SemanticBasis::of(graph),
+            basis: SemanticBasis::of(validator.graph()),
             source: source.clone(),
             destination: destination.clone(),
             value,
             destination_failure,
         };
-        if verify_counterexample_in(validator, graph, source, destination, &certificate).is_ok() {
+        let ok = verify_counterexample_in(
+            validator,
+            validator.graph(),
+            source,
+            destination,
+            &certificate,
+        )
+        .is_ok();
+        ok.then_some(certificate)
+    };
+    for value in [
+        (!source.required).then_some(SlotValue::Absent),
+        source.nullable.then_some(SlotValue::Null),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(certificate) = try_counterexample(validator, value) {
             return CompatibilityDecision::Incompatible(certificate);
+        }
+    }
+    let metadata = validator.shared_metadata().clone();
+    let fuel = bounds
+        .type_obligation_limit()
+        .min(metadata.graph().nodes.len() + 1);
+    let max_sample_length = bounds.sample_length_limit();
+    let mut first_obj: Option<Vec<(String, JsonValue)>> = None;
+    let mut found: Option<CounterexampleCertificate> = None;
+    visit_candidates_in(
+        &metadata,
+        fuel,
+        &SampleSeen {
+            listed: &[],
+            visited: None,
+        },
+        &source.type_ref,
+        &mut |candidate| {
+            if !sample_within_bound(max_sample_length, &candidate) {
+                return false;
+            }
+            if first_obj.is_none() {
+                if let JsonValue::Obj(members) = &candidate {
+                    first_obj = Some(members.clone());
+                }
+            }
+            if let Some(certificate) = try_counterexample(validator, SlotValue::Present(candidate))
+            {
+                found = Some(certificate);
+                return true;
+            }
+            false
+        },
+    );
+    if let Some(certificate) = found {
+        return CompatibilityDecision::Incompatible(certificate);
+    }
+    if let (Some(TypeShape::Product(source_spec)), Some(TypeShape::Product(destination_spec))) = (
+        resolved_shape(metadata.graph(), &source.type_ref),
+        resolved_shape(metadata.graph(), &destination.type_ref),
+    ) {
+        if let Some(members) = first_obj {
+            for field in &destination_spec.fields {
+                if source_spec
+                    .fields
+                    .iter()
+                    .any(|declared| declared.wire_name == field.wire_name)
+                {
+                    continue;
+                }
+                for value in [
+                    JsonValue::Null,
+                    JsonValue::Bool(true),
+                    JsonValue::Str("x".into()),
+                    JsonValue::Str("y".into()),
+                    JsonValue::Num(BigInt::zero()),
+                ] {
+                    let candidate = JsonValue::Obj(
+                        std::iter::once((field.wire_name.clone(), value))
+                            .chain(members.iter().cloned())
+                            .collect(),
+                    );
+                    if sample_within_bound(max_sample_length, &candidate) {
+                        if let Some(certificate) =
+                            try_counterexample(validator, SlotValue::Present(candidate))
+                        {
+                            return CompatibilityDecision::Incompatible(certificate);
+                        }
+                    }
+                }
+            }
+        }
+        if let ExtraMembers::Allow { key_format, value } = &source_spec.extras {
+            let keys = format_use_samples(&metadata.graph().profile, key_format, 1);
+            if !keys.is_empty() {
+                visit_candidates_in(
+                    &metadata,
+                    fuel,
+                    &SampleSeen {
+                        listed: &[],
+                        visited: None,
+                    },
+                    &value.type_ref,
+                    &mut |extra| {
+                        if !sample_within_bound(max_sample_length, &extra) {
+                            return false;
+                        }
+                        for key in &keys {
+                            let candidate = JsonValue::Obj(vec![(key.clone(), extra.clone())]);
+                            if sample_within_bound(max_sample_length, &candidate) {
+                                if let Some(certificate) =
+                                    try_counterexample(validator, SlotValue::Present(candidate))
+                                {
+                                    found = Some(certificate);
+                                    return true;
+                                }
+                            }
+                        }
+                        false
+                    },
+                );
+                if let Some(certificate) = found {
+                    return CompatibilityDecision::Incompatible(certificate);
+                }
+            }
         }
     }
     structural
@@ -1015,27 +1127,310 @@ pub fn find_accepted_slot_candidate(
     contract: &SlotContract,
     mut inspect: impl FnMut(&SlotValue, bool) -> SlotCandidateControl,
 ) -> SlotCandidateSearch {
-    let fuel = bounds
-        .type_obligation_limit()
-        .min(validator.graph().nodes.len() + 1);
-    let candidates = sample_candidates_with(validator, fuel, &[], &contract.type_ref);
-    for value in slot_values(validator, contract, candidates) {
-        let within_bound = match &value {
-            SlotValue::Present(sample) => sample_within_bound(bounds.sample_length_limit(), sample),
-            SlotValue::Absent | SlotValue::Null => true,
-        };
-        match inspect(&value, within_bound) {
-            SlotCandidateControl::Accept if within_bound => {
-                return SlotCandidateSearch::AcceptedWithinBound(value);
-            }
-            SlotCandidateControl::Accept => {
-                return SlotCandidateSearch::AcceptedBeyondSampleBound(value);
-            }
+    for value in [
+        (!contract.required).then_some(SlotValue::Absent),
+        contract.nullable.then_some(SlotValue::Null),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !matches!(
+            validator.accepts_slot(contract, borrowed_slot(&value)),
+            ValueDecision::Accepted
+        ) {
+            continue;
+        }
+        match inspect(&value, true) {
+            SlotCandidateControl::Accept => return SlotCandidateSearch::AcceptedWithinBound(value),
             SlotCandidateControl::Continue => {}
             SlotCandidateControl::StopNoEvidence => return SlotCandidateSearch::NoEvidence,
         }
     }
-    SlotCandidateSearch::NoEvidence
+    let metadata = validator.shared_metadata().clone();
+    let fuel = bounds
+        .type_obligation_limit()
+        .min(metadata.graph().nodes.len() + 1);
+    let max_sample_length = bounds.sample_length_limit();
+    let mut found = None;
+    let mut stopped = false;
+    visit_candidates_in(
+        &metadata,
+        fuel,
+        &SampleSeen {
+            listed: &[],
+            visited: None,
+        },
+        &contract.type_ref,
+        &mut |candidate| {
+            let value = SlotValue::Present(candidate);
+            if !matches!(
+                validator.accepts_slot(contract, borrowed_slot(&value)),
+                ValueDecision::Accepted
+            ) {
+                return false;
+            }
+            let within_bound = match &value {
+                SlotValue::Present(sample) => sample_within_bound(max_sample_length, sample),
+                SlotValue::Absent | SlotValue::Null => true,
+            };
+            match inspect(&value, within_bound) {
+                SlotCandidateControl::Accept => {
+                    found = Some(if within_bound {
+                        SlotCandidateSearch::AcceptedWithinBound(value)
+                    } else {
+                        SlotCandidateSearch::AcceptedBeyondSampleBound(value)
+                    });
+                    true
+                }
+                SlotCandidateControl::Continue => false,
+                SlotCandidateControl::StopNoEvidence => {
+                    stopped = true;
+                    true
+                }
+            }
+        },
+    );
+    if stopped {
+        SlotCandidateSearch::NoEvidence
+    } else {
+        found.unwrap_or(SlotCandidateSearch::NoEvidence)
+    }
+}
+
+fn push_unique_length(lengths: &mut Vec<usize>, length: usize) {
+    if !lengths.contains(&length) {
+        lengths.push(length);
+    }
+}
+
+struct ProductVisit<'a> {
+    metadata: &'a PreparedMetadata<'a>,
+    inner_fuel: usize,
+    child_seen: &'a SampleSeen<'a>,
+    limit: usize,
+    emitted: usize,
+    stopped: bool,
+    members: Vec<(String, JsonValue)>,
+}
+
+fn visit_product_members_lazy(
+    state: &mut ProductVisit<'_>,
+    fields: &[FieldSpec],
+    emit: &mut dyn FnMut(Vec<(String, JsonValue)>) -> bool,
+) {
+    if state.stopped || state.emitted >= state.limit {
+        return;
+    }
+    let Some((field, rest)) = fields.split_first() else {
+        state.emitted += 1;
+        if emit(state.members.clone()) {
+            state.stopped = true;
+        }
+        return;
+    };
+    if !field.slot.required {
+        let before = state.emitted;
+        visit_product_members_lazy(state, rest, emit);
+        if state.stopped || state.emitted >= state.limit || state.emitted == before {
+            return;
+        }
+    }
+    if field.slot.nullable {
+        let before = state.emitted;
+        state
+            .members
+            .push((field.wire_name.clone(), JsonValue::Null));
+        visit_product_members_lazy(state, rest, emit);
+        state.members.pop();
+        if state.stopped || state.emitted >= state.limit || state.emitted == before {
+            return;
+        }
+    }
+    let metadata = state.metadata;
+    let inner_fuel = state.inner_fuel;
+    let child_seen = state.child_seen;
+    visit_candidates_in(
+        metadata,
+        inner_fuel,
+        child_seen,
+        &field.slot.type_ref,
+        &mut |value| {
+            let before = state.emitted;
+            state.members.push((field.wire_name.clone(), value));
+            visit_product_members_lazy(state, rest, emit);
+            state.members.pop();
+            state.stopped || state.emitted >= state.limit || state.emitted == before
+        },
+    );
+}
+
+fn visit_candidates_in(
+    metadata: &PreparedMetadata<'_>,
+    fuel: usize,
+    seen: &SampleSeen<'_>,
+    reference: &TypeRef,
+    emit: &mut dyn FnMut(JsonValue) -> bool,
+) -> bool {
+    let graph = metadata.graph();
+    if fuel == 0 || seen.contains(reference) {
+        return false;
+    }
+    let Some(node) = metadata
+        .node_index(reference)
+        .and_then(|position| graph.nodes.get(position))
+    else {
+        return false;
+    };
+    let inner = fuel - 1;
+    let child_seen = SampleSeen {
+        listed: seen.listed,
+        visited: Some((reference, seen)),
+    };
+    let mut emit_checked = |value: JsonValue| -> bool {
+        accepts_view_in(metadata, reference, JsonValueView::from_json(&value)) && emit(value)
+    };
+    match &node.shape {
+        TypeShape::Alias { target, .. } => {
+            visit_candidates_in(metadata, inner, &child_seen, target, &mut emit_checked)
+        }
+        TypeShape::Array(spec) => {
+            let mut lengths = Vec::new();
+            if let Some(min_len) = spec.min_length.as_ref().and_then(ToPrimitive::to_usize) {
+                push_unique_length(&mut lengths, min_len);
+            }
+            push_unique_length(&mut lengths, 0);
+            push_unique_length(&mut lengths, 1);
+            if let Some(max_len) = spec.max_length.as_ref().and_then(ToPrimitive::to_usize) {
+                push_unique_length(&mut lengths, max_len);
+            }
+            for length in lengths {
+                if length == 0 {
+                    if emit_checked(JsonValue::Arr(vec![])) {
+                        return true;
+                    }
+                    continue;
+                }
+                if spec.item.nullable && emit_checked(JsonValue::Arr(vec![JsonValue::Null; length]))
+                {
+                    return true;
+                }
+                if visit_candidates_in(
+                    metadata,
+                    inner,
+                    &child_seen,
+                    &spec.item.type_ref,
+                    &mut |item| emit_checked(JsonValue::Arr(vec![item; length])),
+                ) {
+                    return true;
+                }
+            }
+            false
+        }
+        TypeShape::Product(spec) => {
+            let mut state = ProductVisit {
+                metadata,
+                inner_fuel: inner,
+                child_seen: &child_seen,
+                limit: fuel,
+                emitted: 0,
+                stopped: false,
+                members: Vec::with_capacity(spec.fields.len()),
+            };
+            visit_product_members_lazy(&mut state, &spec.fields, &mut |obj_members| {
+                emit_checked(JsonValue::Obj(obj_members))
+            });
+            if state.stopped {
+                return true;
+            }
+            if let ExtraMembers::Allow { key_format, value } = &spec.extras {
+                if let Some(key) = format_use_samples(&graph.profile, key_format, 1)
+                    .into_iter()
+                    .next()
+                {
+                    let mut stopped = false;
+                    let mut tried = false;
+                    visit_candidates_in(
+                        metadata,
+                        inner,
+                        &child_seen,
+                        &value.type_ref,
+                        &mut |extra| {
+                            if tried {
+                                return true;
+                            }
+                            tried = true;
+                            stopped = emit_checked(JsonValue::Obj(vec![(key.clone(), extra)]));
+                            true
+                        },
+                    );
+                    if stopped {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        TypeShape::TaggedUnion(spec) => {
+            let tag_key = graph
+                .profile
+                .tag
+                .as_ref()
+                .map(|model| model.key.clone())
+                .unwrap_or_default();
+            for branch in &spec.branches {
+                if visit_candidates_in(metadata, inner, &child_seen, &branch.target, &mut |value| {
+                    union_branch_sample(&graph.profile, &tag_key, branch, value)
+                        .is_some_and(&mut emit_checked)
+                }) {
+                    return true;
+                }
+            }
+            false
+        }
+        TypeShape::Boolean(spec) => match spec.const_value {
+            Some(value) => emit_checked(JsonValue::Bool(value)),
+            None => emit_checked(JsonValue::Bool(false)) || emit_checked(JsonValue::Bool(true)),
+        },
+        TypeShape::Integer(spec) => integer_candidates(graph, spec)
+            .into_iter()
+            .any(&mut emit_checked),
+        TypeShape::Decimal(spec) => decimal_candidates(spec).into_iter().any(&mut emit_checked),
+        TypeShape::String(spec) => string_candidates(graph, spec, fuel)
+            .into_iter()
+            .any(&mut emit_checked),
+        TypeShape::Bytes(spec) => {
+            let mut lengths = Vec::new();
+            if let Some(min_len) = spec.minimum.as_ref().and_then(ToPrimitive::to_usize) {
+                push_unique_length(&mut lengths, min_len);
+            }
+            push_unique_length(&mut lengths, 0);
+            push_unique_length(&mut lengths, 1);
+            if let Some(max_len) = spec.maximum.as_ref().and_then(ToPrimitive::to_usize) {
+                push_unique_length(&mut lengths, max_len);
+            }
+            bytes_sample_values(graph, &lengths)
+                .into_iter()
+                .any(&mut emit_checked)
+        }
+        TypeShape::RawBody { .. } => bytes_sample_values(graph, &[0, 1])
+            .into_iter()
+            .any(&mut emit_checked),
+        TypeShape::Sealed { tag, refinements } => sealed_candidates(graph, tag, refinements)
+            .into_iter()
+            .any(&mut emit_checked),
+        TypeShape::Never | TypeShape::Opaque { .. } => false,
+        TypeShape::Unit => emit_checked(JsonValue::Null),
+        TypeShape::Unknown(_) => [
+            JsonValue::Obj(vec![]),
+            JsonValue::Null,
+            JsonValue::Bool(false),
+            JsonValue::Num(BigInt::zero()),
+            JsonValue::Str(String::new()),
+            JsonValue::Arr(vec![]),
+        ]
+        .into_iter()
+        .any(&mut emit_checked),
+    }
 }
 fn format_samples(
     profile: &VersionedSemanticProfile,
@@ -1605,29 +2000,48 @@ fn product_members(
     limit: usize,
     recurse: &dyn Fn(&TypeRef) -> Vec<JsonValue>,
 ) -> Vec<Vec<(String, JsonValue)>> {
+    if limit == 0 {
+        return vec![];
+    }
     let Some((field, rest)) = fields.split_first() else {
         return vec![vec![]];
     };
     let remaining = product_members(rest, limit, recurse);
-    let mut here: Vec<Option<JsonValue>> = Vec::new();
+    if remaining.is_empty() {
+        return vec![];
+    }
+    let mut results = Vec::with_capacity(limit);
     if !field.slot.required {
-        here.push(None);
+        for members in &remaining {
+            results.push(members.clone());
+            if results.len() >= limit {
+                return results;
+            }
+        }
     }
     if field.slot.nullable {
-        here.push(Some(JsonValue::Null));
+        for members in &remaining {
+            let mut next = Vec::with_capacity(members.len() + 1);
+            next.push((field.wire_name.clone(), JsonValue::Null));
+            next.extend(members.iter().cloned());
+            results.push(next);
+            if results.len() >= limit {
+                return results;
+            }
+        }
     }
-    here.extend(recurse(&field.slot.type_ref).into_iter().map(Some));
-    here.iter()
-        .flat_map(|value| {
-            remaining.iter().map(move |members| match value {
-                None => members.clone(),
-                Some(value) => std::iter::once((field.wire_name.clone(), value.clone()))
-                    .chain(members.iter().cloned())
-                    .collect(),
-            })
-        })
-        .take(limit)
-        .collect()
+    for value in recurse(&field.slot.type_ref) {
+        for members in &remaining {
+            let mut next = Vec::with_capacity(members.len() + 1);
+            next.push((field.wire_name.clone(), value.clone()));
+            next.extend(members.iter().cloned());
+            results.push(next);
+            if results.len() >= limit {
+                return results;
+            }
+        }
+    }
+    results
 }
 fn tagged_union_candidates(
     graph: &SemanticGraph,

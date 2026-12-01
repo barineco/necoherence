@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::identifiers::{
-    boolean, lower, lower_identifier, quote, ref_name, reference_literal, upper_identifier, Names,
+    boolean, lower, product_field_identifier, quote, ref_name, reference_literal, upper_identifier,
+    Names,
 };
-use super::wire::{field, invalid, list, scalar_text, tag, text, Result};
+use super::wire::{field, flag, invalid, list, scalar_text, tag, text, Result};
 use crate::renderer::RenderFailure;
 use serde_json::Value;
 
@@ -249,15 +250,32 @@ fn scalar(type_name: &str, shape: &Value, profile: &Value) -> Result<Parts> {
                 ),
             ),
         },
-        "Bytes" | "RawBody" => (
-            "List(Int)",
-            format!(
-                "use encoded <- result.try(case value.wire {{ Some(text) -> Ok(text) None -> result.map_error(native.encode_bytes(value.value), fn(_) {{ runtime.Representation({reference}, \"byte outside 0..255\") }}) }}) Ok(runtime.bytes_wire(prepared(context), encoded))"
-            ),
-            format!(
-                "use payload <- result.try(case graph(context).profile.bytes_policy {{ Some(types.BytesPolicy(wrapper: Some(name), ..)) -> result.map(result.map_error(result.try(runtime.named_wrapper(prepared(context), name), fn(wrapper) {{ runtime.wrap_decode(wrapper, value) }}), fn(_) {{ runtime.Representation({reference}, \"wrapper decode\") }}), kdl.JsonValueStr) _ -> Ok(value) }}) case payload {{ kdl.JsonValueStr(text) -> {{ use bytes <- result.try(result.map_error(native.decode_bytes(text), fn(_) {{ runtime.Representation({reference}, \"invalid base64\") }})) Ok({type_name}(bytes, Some(text))) }} _ -> representation({reference}) }}"
-            ),
-        ),
+        "Bytes" | "RawBody" => {
+            let bytes_urlsafe = profile
+                .get("bytes_policy")
+                .and_then(|policy| policy.get("alphabet"))
+                .and_then(|alphabet| alphabet.get("tag"))
+                .and_then(Value::as_str)
+                == Some("UrlSafe");
+            let encode_native = if bytes_urlsafe {
+                format!(
+                    "result.map(result.map_error(native.encode_bytes(value.value), fn(_) {{ runtime.Representation({reference}, \"byte outside 0..255\") }}), fn(text) {{ string.replace(string.replace(text, \"+\", \"-\"), \"/\", \"_\") }})"
+                )
+            } else {
+                format!(
+                    "result.map_error(native.encode_bytes(value.value), fn(_) {{ runtime.Representation({reference}, \"byte outside 0..255\") }})"
+                )
+            };
+            (
+                "List(Int)",
+                format!(
+                    "use encoded <- result.try(case value.wire {{ Some(text) -> Ok(text) None -> {encode_native} }}) Ok(runtime.bytes_wire(prepared(context), encoded))"
+                ),
+                format!(
+                    "use payload <- result.try(case graph(context).profile.bytes_policy {{ Some(types.BytesPolicy(wrapper: Some(name), ..)) -> result.map(result.map_error(result.try(runtime.named_wrapper(prepared(context), name), fn(wrapper) {{ runtime.wrap_decode(wrapper, value) }}), fn(_) {{ runtime.Representation({reference}, \"wrapper decode\") }}), kdl.JsonValueStr) _ -> Ok(value) }}) case payload {{ kdl.JsonValueStr(text) -> {{ use bytes <- result.try(result.map_error(native.decode_bytes(text), fn(_) {{ runtime.Representation({reference}, \"invalid base64\") }})) Ok({type_name}(bytes, Some(text))) }} _ -> representation({reference}) }}"
+                ),
+            )
+        }
         "Unit" => (
             "Nil",
             "Ok(kdl.JsonValueNull)".to_owned(),
@@ -330,7 +348,7 @@ fn product(type_name: &str, spec: &Value, names: &Names) -> Result<Parts> {
             let child = names.name(field(slot, "type_ref")?)?.to_owned();
             Ok((
                 text(member, "wire_name")?.to_owned(),
-                lower_identifier(text(member, "wire_name")?, "field"),
+                product_field_identifier(text(member, "wire_name")?),
                 child,
             ))
         })
@@ -410,22 +428,42 @@ fn product(type_name: &str, spec: &Value, names: &Names) -> Result<Parts> {
 }
 
 fn array(type_name: &str, spec: &Value, names: &Names) -> Result<Parts> {
-    let child = names
-        .name(field(field(spec, "item")?, "type_ref")?)?
-        .to_owned();
+    let item = field(spec, "item")?;
+    let child = names.name(field(item, "type_ref")?)?.to_owned();
+    let nullable = flag(item, "nullable")?;
     let function_name = lower(type_name);
     let reference = ref_name(type_name);
+    let child_fn = lower(&child);
+    let (payload, pack_body, unpack_body) = if nullable {
+        (
+            format!("List(Option({child}))"),
+            format!(
+                "result.map(list.try_map(value.value, fn(item) {{ case item {{ None -> Ok(kdl.JsonValueNull) Some(item) -> pack_{child_fn}(context, item) }} }}), kdl.JsonValueArr)"
+            ),
+            format!(
+                "case value {{ kdl.JsonValueArr(items) -> result.map(list.try_map(items, fn(item) {{ case item {{ kdl.JsonValueNull -> Ok(None) _ -> result.map(unpack_{child_fn}(context, item), Some) }} }}), {type_name}) _ -> representation({reference}) }}"
+            ),
+        )
+    } else {
+        (
+            format!("List({child})"),
+            format!(
+                "result.map(list.try_map(value.value, fn(item) {{ pack_{child_fn}(context, item) }}), kdl.JsonValueArr)"
+            ),
+            format!(
+                "case value {{ kdl.JsonValueArr(items) -> result.map(list.try_map(items, fn(item) {{ unpack_{child_fn}(context, item) }}), {type_name}) _ -> representation({reference}) }}"
+            ),
+        )
+    };
     Ok(Parts {
-        payload: format!("List({child})"),
+        payload,
         declarations: Vec::new(),
         functions: vec![
             format!(
-                "fn pack_{function_name}(context: Context, value: {type_name}) -> Result(kdl.JsonValue, ValueFailure) {{ result.map(list.try_map(value.value, fn(item) {{ pack_{}(context, item) }}), kdl.JsonValueArr) }}",
-                lower(&child)
+                "fn pack_{function_name}(context: Context, value: {type_name}) -> Result(kdl.JsonValue, ValueFailure) {{ {pack_body} }}"
             ),
             format!(
-                "fn unpack_{function_name}(context: Context, value: kdl.JsonValue) -> Result({type_name}, ValueFailure) {{ case value {{ kdl.JsonValueArr(items) -> result.map(list.try_map(items, fn(item) {{ unpack_{}(context, item) }}), {type_name}) _ -> representation({reference}) }} }}",
-                lower(&child)
+                "fn unpack_{function_name}(context: Context, value: kdl.JsonValue) -> Result({type_name}, ValueFailure) {{ {unpack_body} }}"
             ),
         ],
     })
@@ -511,6 +549,20 @@ fn union(type_name: &str, spec: &Value, names: &Names) -> Result<Parts> {
     let payload = format!("{type_name}Payload");
     let function_name = lower(type_name);
     let reference = ref_name(type_name);
+    if branches.is_empty() {
+        return Ok(Parts {
+            payload: payload.clone(),
+            declarations: vec![format!("pub type {payload} {{}}")],
+            functions: vec![
+                format!(
+                    "fn pack_{function_name}(_context: Context, _value: {type_name}) -> Result(kdl.JsonValue, ValueFailure) {{ Error(runtime.Representation({reference}, \"Uninhabited\")) }}"
+                ),
+                format!(
+                    "fn unpack_{function_name}(_context: Context, _value: kdl.JsonValue) -> Result({type_name}, ValueFailure) {{ Error(runtime.Representation({reference}, \"Uninhabited\")) }}"
+                ),
+            ],
+        });
+    }
     let mut declaration = vec![format!("pub type {payload} {{")];
     for (_, variant, child) in &branches {
         declaration.push(format!("  {type_name}{variant}(value: {child})"));

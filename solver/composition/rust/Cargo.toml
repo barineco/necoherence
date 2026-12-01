@@ -3,7 +3,7 @@
 
 [package]
 name = "necoherence-composition-solver"
-version = "0.3.0"
+version = "0.3.2"
 edition = "2021"
 license = "AGPL-3.0-only"
 description = "Composition search for necoherence"
@@ -19,7 +19,7 @@ name = "necoherence_composition_solver"
 path = "src/lib.rs"
 
 [dependencies]
-necoherence = { version = "0.3.0", path = "../../../packages/rust/adapter" }
+necoherence = { version = "0.3.2", path = "../../../packages/rust/adapter" }
 necoherence-solver = { version = "0.3.0", path = "../../rust" }
 num-bigint = "0.4"
 num-traits = "0.2"

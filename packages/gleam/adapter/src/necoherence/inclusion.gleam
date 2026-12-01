@@ -574,12 +574,27 @@ fn length_bounds_included(
 }
 
 fn string_rule_check(
+  graph: types.SemanticGraph,
   source: types.StringSpec,
   destination: types.StringSpec,
 ) -> Bool {
-  types.StringSpec(..source, lengths: [])
-  == types.StringSpec(..destination, lengths: [])
-  && length_bounds_included(source.lengths, destination.lengths)
+  source.wrapper == destination.wrapper
+  && case string_finite(source) {
+    Some(values) ->
+      list.all(values, fn(value) {
+        case validation.string_condition(graph.profile, source, value) {
+          None ->
+            validation.string_condition(graph.profile, destination, value)
+            == None
+          Some(_) -> True
+        }
+      })
+    None ->
+      destination.const_value == None
+      && destination.enum_values == None
+      && length_bounds_included(source.lengths, destination.lengths)
+      && format_included(graph, source.format, destination.format)
+  }
 }
 
 fn field_named(
@@ -1051,7 +1066,7 @@ fn check_pair_fuel(
                     },
                   )
                   use _ <- result.try(check_child_coverage(table, entry, []))
-                  constraint(string_rule_check(s, d))
+                  constraint(string_rule_check(graph, s, d))
                 }
                 types.ArrayShape(s), types.ArrayShape(d) -> {
                   use _ <- result.try(rule_is(InclusionArray))
@@ -1628,7 +1643,7 @@ fn describe_pair(
                 False -> rejected(ConstraintImplication)
               }
             types.StringShape(s), types.StringShape(d) ->
-              case string_rule_check(s, d) {
+              case string_rule_check(graph, s, d) {
                 True -> row(StringConditions, [])
                 False -> rejected(ConstraintImplication)
               }

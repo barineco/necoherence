@@ -64,7 +64,7 @@ fn slot_types(ports: &[Port]) -> String {
 fn variables(ports: &[Port]) -> String {
     ports
         .iter()
-        .map(|port| port.variable.as_str())
+        .map(|port| format!("port_{}", port.variable))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -175,12 +175,12 @@ fn operation(
     ));
     for port in &inputs {
         lines.push(format!(
-            "  use {v} <- result.try(runtime.map_slot(input.{v}, fn(item) {{ pack_{}(context, item) }}))",
+            "  use port_{v} <- result.try(runtime.map_slot(input.{v}, fn(item) {{ pack_{}(context, item) }}))",
             lower(&port.child),
             v = port.variable
         ));
         lines.push(format!(
-            "  use _ <- result.try(runtime.validate_slot(prepared(context), types.SlotContract({}, {}, {}), {}))",
+            "  use _ <- result.try(runtime.validate_slot(prepared(context), types.SlotContract({}, {}, {}), port_{}))",
             ref_name(&port.child),
             boolean(port.required),
             boolean(port.nullable),
@@ -198,12 +198,12 @@ fn operation(
         lines.push(format!("    {} -> {{", pattern(prefix, outcome)));
         for port in &outcome.ports {
             lines.push(format!(
-                "      use {v} <- result.try(runtime.map_slot({v}, fn(item) {{ pack_{}(context, item) }}))",
+                "      use port_{v} <- result.try(runtime.map_slot(port_{v}, fn(item) {{ pack_{}(context, item) }}))",
                 lower(&port.child),
                 v = port.variable
             ));
             lines.push(format!(
-                "      use _ <- result.try(runtime.validate_slot(prepared(context), types.SlotContract({}, {}, {}), {}))",
+                "      use _ <- result.try(runtime.validate_slot(prepared(context), types.SlotContract({}, {}, {}), port_{}))",
                 ref_name(&port.child),
                 boolean(port.required),
                 boolean(port.nullable),
@@ -227,7 +227,7 @@ fn operation(
         lines.push(format!("    {} -> {{", pattern(prefix, outcome)));
         for port in &outcome.ports {
             lines.push(format!(
-                "      use {v} <- result.try(result.map_error(runtime.map_slot({v}, fn(item) {{ pack_{}(context, item) }}), signatures.Codec))",
+                "      use port_{v} <- result.try(result.map_error(runtime.map_slot(port_{v}, fn(item) {{ pack_{}(context, item) }}), signatures.Codec))",
                 lower(&port.child),
                 v = port.variable
             ));
@@ -237,7 +237,7 @@ fn operation(
             .iter()
             .map(|port| {
                 format!(
-                    "#(composition.PortId({}), {})",
+                    "#(composition.PortId({}), port_{})",
                     quote(&port.id),
                     port.variable
                 )
@@ -273,12 +273,12 @@ fn operation(
         ));
         for port in &outcome.ports {
             lines.push(format!(
-                "      use {v} <- result.try(result.map_error(list.key_find(output.values, composition.PortId({})), fn(_) {{ signatures.syntax(\"missing outcome port\") }}))",
+                "      use port_{v} <- result.try(result.map_error(list.key_find(output.values, composition.PortId({})), fn(_) {{ signatures.syntax(\"missing outcome port\") }}))",
                 quote(&port.id),
                 v = port.variable
             ));
             lines.push(format!(
-                "      use {v} <- result.try(result.map_error(runtime.map_slot({v}, fn(item) {{ unpack_{}(context, item) }}), signatures.Codec))",
+                "      use port_{v} <- result.try(result.map_error(runtime.map_slot(port_{v}, fn(item) {{ unpack_{}(context, item) }}), signatures.Codec))",
                 lower(&port.child),
                 v = port.variable
             ));

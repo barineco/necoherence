@@ -320,7 +320,7 @@ checksum = "f34d63950b473703f7effb0cf54fe379d96e52ec92f19286ddb70b56192742cd"
 
 [[package]]
 name = "necoherence"
-version = "0.3.0"
+version = "0.3.2"
 dependencies = [
  "neco-quotient-application",
  "neco-quotient-certificate",

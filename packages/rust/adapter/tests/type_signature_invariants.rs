@@ -1875,3 +1875,117 @@ fn union_child_coverage_precedes_union_remainder_as_lean_does() {
         Err(composition::InclusionFailure::ChildCoverage(0))
     ));
 }
+
+#[test]
+fn string_rule_checks_format_choice_and_finite_inclusion() {
+    let mut library = union_fixture().0;
+    let did_rule = FormatRule::Sequence(vec![
+        FormatRule::Literal("did:".into()),
+        FormatRule::Identifier {
+            first_alphabet: "a".into(),
+            rest_alphabet: "a".into(),
+            min_length: BigUint::from(1u8),
+            max_length: Some(BigUint::from(8u8)),
+            exact_length: None,
+            forbidden: vec![],
+        },
+    ]);
+    let handle_rule = FormatRule::Literal("alice.test".into());
+    let at_id_rule = FormatRule::Choice(vec![did_rule.clone(), handle_rule.clone()]);
+    library.profile.format_bindings.extend([
+        FormatBinding {
+            name: "did".into(),
+            reference: library.profile.reference.clone(),
+            rule: did_rule,
+        },
+        FormatBinding {
+            name: "handle".into(),
+            reference: library.profile.reference.clone(),
+            rule: handle_rule,
+        },
+        FormatBinding {
+            name: "at-identifier".into(),
+            reference: library.profile.reference.clone(),
+            rule: at_id_rule,
+        },
+    ]);
+    let string_node = |id: &str, spec: StringSpec| TypeNodeInput {
+        id: id.into(),
+        shape: Shape::String(spec),
+    };
+    let plain = StringSpec {
+        format: None,
+        lengths: vec![],
+        wrapper: None,
+        const_value: None,
+        enum_values: None,
+        examples: vec![],
+        default_value: None,
+    };
+    library.nodes.extend([
+        string_node("plain", plain.clone()),
+        string_node(
+            "plain_with_meta",
+            StringSpec {
+                examples: vec!["x".into()],
+                default_value: Some("x".into()),
+                ..plain.clone()
+            },
+        ),
+        string_node(
+            "did_str",
+            StringSpec {
+                format: Some(FormatUse::Named("did".into())),
+                ..plain.clone()
+            },
+        ),
+        string_node(
+            "at_id_str",
+            StringSpec {
+                format: Some(FormatUse::Named("at-identifier".into())),
+                ..plain.clone()
+            },
+        ),
+        string_node(
+            "const_did",
+            StringSpec {
+                const_value: Some("did:a".into()),
+                ..plain.clone()
+            },
+        ),
+        string_node(
+            "enum_did",
+            StringSpec {
+                enum_values: Some(vec!["did:a".into(), "alice.test".into()]),
+                ..plain.clone()
+            },
+        ),
+    ]);
+    let graph = check_type_signatures(&library).unwrap();
+    for (src, dst) in [
+        ("did_str", "at_id_str"),
+        ("did_str", "plain"),
+        ("const_did", "did_str"),
+        ("const_did", "at_id_str"),
+        ("const_did", "enum_did"),
+        ("enum_did", "at_id_str"),
+        ("plain", "plain_with_meta"),
+        ("plain_with_meta", "plain"),
+    ] {
+        let decision = check_assignable(&graph, &present_slot(src), &present_slot(dst), 64);
+        assert!(
+            matches!(decision, CompatibilityDecision::Compatible(_)),
+            "expected {src} <= {dst}, got {decision:?}"
+        );
+    }
+    let reverse = check_assignable(
+        &graph,
+        &present_slot("at_id_str"),
+        &present_slot("did_str"),
+        64,
+    );
+    assert!(
+        matches!(reverse, CompatibilityDecision::Incompatible(_)),
+        "expected at_id_str </= did_str counterexample, got {reverse:?}"
+    );
+}

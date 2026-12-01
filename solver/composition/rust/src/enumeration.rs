@@ -231,24 +231,28 @@ fn enumerate_bindings_fuel(
                     })
                     .take(max + 1)
                     .collect();
-                let mut extended = if required {
-                    Vec::new()
-                } else {
-                    products.clone()
-                };
-                for fields in &products {
+                let total = (if required { 0 } else { products.len() })
+                    .saturating_add(products.len().saturating_mul(allowed.len()));
+                if max < total {
+                    result
+                        .obligations
+                        .push(UnresolvedObligation::BindingBoundExhausted);
+                }
+                let mut extended = Vec::with_capacity(total.min(max));
+                if !required {
+                    extended.extend(products.iter().take(max).cloned());
+                }
+                'outer: for fields in &products {
                     for binding in &allowed {
+                        if extended.len() >= max {
+                            break 'outer;
+                        }
                         let mut fields = fields.clone();
                         fields.push((field.wire_name.clone(), (*binding).clone()));
                         extended.push(fields);
                     }
                 }
-                if max < extended.len() {
-                    result
-                        .obligations
-                        .push(UnresolvedObligation::BindingBoundExhausted);
-                }
-                products = extended.into_iter().take(max).collect();
+                products = extended;
                 if products.is_empty() {
                     break;
                 }
@@ -419,40 +423,48 @@ pub fn enumerate_invocations(
                 enumerate_bindings(prepared, state, &port.contract, &port.source_constraint);
             result.obligations.extend(choices.obligations);
             result.cost += choices.cost;
-            let mut extended = Vec::new();
-            for selected in &inputs {
+            let total = inputs.len().saturating_mul(choices.values.len());
+            if max < total {
+                result
+                    .obligations
+                    .push(UnresolvedObligation::BindingBoundExhausted);
+            }
+            let mut extended = Vec::with_capacity(total.min(max));
+            'outer: for selected in &inputs {
                 for binding in &choices.values {
+                    if extended.len() >= max {
+                        break 'outer;
+                    }
                     let mut selected = selected.clone();
                     selected.push((port.id.clone(), binding.clone()));
                     extended.push(selected);
                 }
             }
-            if max < extended.len() {
-                result
-                    .obligations
-                    .push(UnresolvedObligation::BindingBoundExhausted);
-            }
-            inputs = extended.into_iter().take(max).collect();
+            inputs = extended;
         }
         let mut resources: Vec<Vec<ResourceBinding>> = vec![Vec::new()];
         for requirement in &function.resource_inputs {
             let choices = enumerate_resources(prepared, state, requirement);
             result.obligations.extend(choices.obligations);
             result.cost += choices.cost;
-            let mut extended = Vec::new();
-            for selected in &resources {
+            let total = resources.len().saturating_mul(choices.values.len());
+            if max < total {
+                result
+                    .obligations
+                    .push(UnresolvedObligation::BindingBoundExhausted);
+            }
+            let mut extended = Vec::with_capacity(total.min(max));
+            'outer: for selected in &resources {
                 for binding in &choices.values {
+                    if extended.len() >= max {
+                        break 'outer;
+                    }
                     let mut selected = selected.clone();
                     selected.push(binding.clone());
                     extended.push(selected);
                 }
             }
-            if max < extended.len() {
-                result
-                    .obligations
-                    .push(UnresolvedObligation::BindingBoundExhausted);
-            }
-            resources = extended.into_iter().take(max).collect();
+            resources = extended;
         }
         for bindings in &inputs {
             for selected_resources in &resources {
@@ -547,20 +559,24 @@ pub fn enumerate_returns(
                     enumerate_bindings(prepared, state, &goal.contract, &goal.source_constraint);
                 result.obligations.extend(choices.obligations);
                 result.cost += choices.cost;
-                let mut extended = Vec::new();
-                for selected in &outputs {
+                let total = outputs.len().saturating_mul(choices.values.len());
+                if max < total {
+                    result
+                        .obligations
+                        .push(UnresolvedObligation::BindingBoundExhausted);
+                }
+                let mut extended = Vec::with_capacity(total.min(max));
+                'outer: for selected in &outputs {
                     for binding in &choices.values {
+                        if extended.len() >= max {
+                            break 'outer;
+                        }
                         let mut selected = selected.clone();
                         selected.push((goal.id.clone(), binding.clone()));
                         extended.push(selected);
                     }
                 }
-                if max < extended.len() {
-                    result
-                        .obligations
-                        .push(UnresolvedObligation::BindingBoundExhausted);
-                }
-                outputs = extended.into_iter().take(max).collect();
+                outputs = extended;
             }
             for selected in outputs {
                 push_checked_return(prepared, state, ReturnPlan::Success(selected), &mut result);

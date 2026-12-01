@@ -39,7 +39,7 @@ function decodeCarrier(reference: V.TypeRef, value: V.ExactJson): Decoded<unknow
       if (child.tag === "Failed") return child;
       items.push(child.value);
     }
-    return decoded(items);
+    return decoded(Object.freeze(items));
   }
   if (shape.tag === "Product") {
     if (value.tag !== "Object") return undecodable("validated product");
@@ -63,11 +63,11 @@ function decodeCarrier(reference: V.TypeRef, value: V.ExactJson): Decoded<unknow
       const tag = V.memberValue(tagKey, value.members);
       if (tag !== undefined) result[tagKey] = V.immutableDynamic(tag);
     }
-    return decoded(V.deepFreeze(V.preserveObjectOrder(result, value.members.map(item => item.key))));
+    return decoded(Object.freeze(V.preserveObjectOrder(result, value.members.map(item => item.key))));
   }
   if (shape.tag === "Sealed") {
     const form = context.profile.tag!.sealed.find(candidate => candidate.tag === shape.fields.tag)!;
-    const result: Record<string, unknown> = {};
+    const result: Record<string, unknown> = Object.create(null);
     for (const field of form.fields) {
       const item = value.tag === "Object" ? V.memberValue(field.key, value.members) : undefined;
       if (item === undefined) continue;
@@ -81,13 +81,14 @@ function decodeCarrier(reference: V.TypeRef, value: V.ExactJson): Decoded<unknow
         result[field.key] = leaf.value;
       }
     }
-    return decoded(V.deepFreeze(result));
+    if (form.extras.tag === "Any" && value.tag === "Object") for (const item of value.members) if (item.key !== context.profile.tag!.key && !form.fields.some(field => field.key === item.key)) result[item.key] = V.immutableDynamic(item.value);
+    return decoded(Object.freeze(result));
   }
   if (shape.tag === "TaggedUnion") {
     const branch = V.selectBranch(context, reference, value);
     if (branch === null) return undecodable("validated union discriminator");
     const child = decodeCarrier(branch.target, value);
-    return child.tag === "Failed" ? child : decoded(V.deepFreeze({ branch: branch.wire_tag, value: child.value }));
+    return child.tag === "Failed" ? child : decoded(Object.freeze({ branch: branch.wire_tag, value: child.value }));
   }
   return decoded(value);
 }
@@ -105,19 +106,20 @@ function encodeCarrier(reference: V.TypeRef, carrier: unknown): V.ExactJson {
   if (shape.tag === "Array") return { tag: "Array", items: (carrier as readonly unknown[]).map(item => item === null && shape.value.item.nullable ? { tag: "Null" } : encodeCarrier(shape.value.item.type_ref, item)) };
   if (shape.tag === "Product") {
     const record = carrier as Record<string, unknown>, members: { key: string; value: V.ExactJson }[] = [];
-    for (const field of shape.value.fields) if (record[field.wire_name] !== undefined) members.push({ key: field.wire_name, value: record[field.wire_name] === null && field.slot.nullable ? { tag: "Null" } : encodeCarrier(field.slot.type_ref, record[field.wire_name]) });
+    for (const field of shape.value.fields) if (Object.hasOwn(record, field.wire_name) && record[field.wire_name] !== undefined) members.push({ key: field.wire_name, value: record[field.wire_name] === null && field.slot.nullable ? { tag: "Null" } : encodeCarrier(field.slot.type_ref, record[field.wire_name]) });
     if (shape.value.extras.tag === "Allow") for (const key of Object.keys(record)) if (!shape.value.fields.some(field => field.wire_name === key) && key !== context.profile.tag?.key) members.push({ key, value: record[key] === null && shape.value.extras.fields.value.nullable ? { tag: "Null" } : encodeCarrier(shape.value.extras.fields.value.type_ref, record[key]) });
     const tagKey = context.profile.tag?.key;
-    if (tagKey !== undefined && !members.some(item => item.key === tagKey) && Object.hasOwn(record, tagKey)) members.push({ key: tagKey, value: { tag: "String", value: record[tagKey] as string } });
+    if (tagKey !== undefined && !members.some(item => item.key === tagKey) && Object.hasOwn(record, tagKey)) members.push({ key: tagKey, value: V.dynamicExact(record[tagKey] as V.DynamicValue) });
     return V.orderedObject(members, record);
   }
   if (shape.tag === "Sealed") {
     const record = carrier as Record<string, unknown>, form = context.profile.tag!.sealed.find(candidate => candidate.tag === shape.fields.tag)!, members: { key: string; value: V.ExactJson }[] = [];
-    for (const field of form.fields) if (record[field.key] !== undefined) {
+    for (const field of form.fields) if (Object.hasOwn(record, field.key) && record[field.key] !== undefined) {
       const refinement = shape.fields.refinements.find(candidate => candidate.key === field.key)?.leaf ?? field.leaf;
       const value = refinement.tag === "String" ? (refinement.value.wrapper === null ? { tag: "String", value: record[field.key] as string } as const : V.wrapEncode(context.profile, refinement.value.wrapper, record[field.key] as string)) : integerExact({ tag: "Integer", value: refinement.value }, record[field.key] as bigint);
       members.push({ key: field.key, value });
     }
+    if (form.extras.tag === "Any") for (const key of Object.keys(record)) if (key !== context.profile.tag!.key && !form.fields.some(field => field.key === key)) members.push({ key, value: V.dynamicExact(record[key] as V.DynamicValue) });
     return V.withMember(context.profile.tag!.key, shape.fields.tag, { tag: "Object", members });
   }
   if (shape.tag === "TaggedUnion") {

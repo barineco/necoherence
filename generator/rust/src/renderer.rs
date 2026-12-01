@@ -33,21 +33,9 @@ impl std::fmt::Display for RenderFailure {
 }
 impl std::error::Error for RenderFailure {}
 
-fn name(value: &str) -> String {
-    let mut result = value.replace(|character: char| !character.is_ascii_alphanumeric(), "_");
-    if result
-        .chars()
-        .next()
-        .is_some_and(|character| character.is_ascii_digit())
-    {
-        result.insert(0, '_');
-    }
-    result
-}
-fn field_name(value: &str) -> String {
-    let candidate = name(value);
-    if matches!(
-        candidate.as_str(),
+fn is_rust_keyword(value: &str) -> bool {
+    matches!(
+        value,
         "as" | "break"
             | "const"
             | "continue"
@@ -98,14 +86,46 @@ fn field_name(value: &str) -> String {
             | "virtual"
             | "yield"
             | "try"
-    ) {
+    )
+}
+fn raw_identifier(value: &str) -> String {
+    let mut result = value.replace(|character: char| !character.is_ascii_alphanumeric(), "_");
+    if result.is_empty()
+        || result
+            .chars()
+            .next()
+            .is_some_and(|character| character.is_ascii_digit())
+    {
+        result.insert(0, '_');
+    }
+    result
+}
+fn name(value: &str) -> String {
+    let result = raw_identifier(value);
+    if is_rust_keyword(&result) {
+        format!("Type_{result}")
+    } else {
+        result
+    }
+}
+fn field_name(value: &str) -> String {
+    let candidate = raw_identifier(value);
+    if is_rust_keyword(&candidate) {
         format!("field_{candidate}")
     } else {
         candidate
     }
 }
+fn product_field_name(value: &str, allow_extras: bool) -> String {
+    let candidate = field_name(value);
+    if allow_extras && candidate == "extras" {
+        "field_extras".to_owned()
+    } else {
+        candidate
+    }
+}
 fn pascal(value: &str) -> String {
-    value
+    let mut result: String = value
         .split(|character: char| !character.is_ascii_alphanumeric())
         .filter(|part| !part.is_empty())
         .map(|part| {
@@ -114,7 +134,18 @@ fn pascal(value: &str) -> String {
                 first.to_ascii_uppercase().to_string() + characters.as_str()
             })
         })
-        .collect()
+        .collect();
+    if result.is_empty() {
+        return "Operation".to_owned();
+    }
+    if result
+        .chars()
+        .next()
+        .is_some_and(|character| character.is_ascii_digit())
+    {
+        result.insert(0, 'N');
+    }
+    result
 }
 fn snake(value: &str) -> String {
     name(value).to_ascii_lowercase()
@@ -267,15 +298,28 @@ fn render_generation_metadata(
     Ok(())
 }
 
+fn unique_identifier(used: &mut std::collections::HashSet<String>, base: String) -> String {
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let mut index = 1usize;
+    loop {
+        let candidate = format!("{base}_{index}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        index += 1;
+    }
+}
+
 fn render_port_record(output: &mut String, record_name: &str, ports: &[SignaturePort]) {
     output.push_str(&format!(
         "#[derive(Debug,Clone,PartialEq)] pub struct {record_name} {{"
     ));
+    let mut used = std::collections::HashSet::new();
     for port in ports {
-        output.push_str(&format!(
-            "pub {}:Option<rt::JsonValue>,",
-            field_name(&port.id)
-        ));
+        let native = unique_identifier(&mut used, field_name(&port.id));
+        output.push_str(&format!("pub {native}:Option<rt::JsonValue>,"));
     }
     output.push_str("}\n");
 }
@@ -315,7 +359,12 @@ fn render_operations(output: &mut String, input: &SignatureGenerationInput) {
         }
         output.push_str("}\n");
         output.push_str(&format!(
-            "impl {type_name}Result {{ pub fn outcome_id(&self)->&'static str{{match self{{"
+            "impl {type_name}Result {{ pub fn outcome_id(&self)->&'static str{{match {} {{",
+            if operation.outcomes.is_empty() {
+                "*self"
+            } else {
+                "self"
+            }
         ));
         for (index, outcome) in operation.outcomes.iter().enumerate() {
             output.push_str(&format!("Self::Outcome{index}(..)=>{:?},", outcome.id));
@@ -401,17 +450,23 @@ fn render_declarations(checked: &CheckedLibrary) -> Result<String, RenderFailure
         output.push_str(&format!("{:?},", node.id));
     }
     output.push_str("];\n");
+    let tag_key = checked
+        .library()
+        .profile
+        .tag
+        .as_ref()
+        .map(|model| model.key.as_str());
     for (index, node) in checked.library().nodes.iter().enumerate() {
         let type_name = name(&node.id);
         match &node.shape {
-            Shape::Unknown(_) => output.push_str(&format!("#[derive(Debug,Clone,PartialEq)] pub struct {type_name}(pub rt::JsonValue); impl WireValue for {type_name} {{ fn write_wire(&self,_:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{Ok(self.0.clone())}} fn read_wire(_:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{let value=value.into_value();Ok(Self(value))}} }}\n")),
-            Shape::Unit => output.push_str(&format!("#[derive(Debug,Clone,PartialEq)] pub struct {type_name}; impl WireValue for {type_name} {{ fn write_wire(&self,_:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{Ok(rt::JsonValue::Null)}} fn read_wire(_:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{let value=value.into_value();match value{{rt::JsonValue::Null=>Ok(Self),_=>Err(rt::representation(\"unit\"))}}}} }}\n")),
-            Shape::Boolean(_) => output.push_str(&format!("#[derive(Debug,Clone,PartialEq)] pub struct {type_name}(pub bool); impl WireValue for {type_name} {{ fn write_wire(&self,_:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{Ok(rt::JsonValue::Bool(self.0))}} fn read_wire(_:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{let value=value.into_value();match value{{rt::JsonValue::Bool(value)=>Ok(Self(value)),_=>Err(rt::representation(\"boolean\"))}}}} }}\n")),
+            Shape::Unknown(_) => output.push_str(&format!("#[derive(Debug,Clone,PartialEq)] pub struct {type_name}(pub rt::JsonValue); impl WireValue for {type_name} {{ fn write_wire(&self,_:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{Ok(self.0.clone())}} fn read_wire(_:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{let value=value.into_value();Ok(Self(value))}} fn read_index()->Option<usize>{{Some({index})}} }}\n")),
+            Shape::Unit => output.push_str(&format!("#[derive(Debug,Clone,PartialEq)] pub struct {type_name}; impl WireValue for {type_name} {{ fn write_wire(&self,_:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{Ok(rt::JsonValue::Null)}} fn read_wire(_:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{let value=value.into_value();match value{{rt::JsonValue::Null=>Ok(Self),_=>Err(rt::representation(\"unit\"))}}}} fn read_index()->Option<usize>{{Some({index})}} }}\n")),
+            Shape::Boolean(_) => output.push_str(&format!("#[derive(Debug,Clone,PartialEq)] pub struct {type_name}(pub bool); impl WireValue for {type_name} {{ fn write_wire(&self,_:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{Ok(rt::JsonValue::Bool(self.0))}} fn read_wire(_:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{let value=value.into_value();match value{{rt::JsonValue::Bool(value)=>Ok(Self(value)),_=>Err(rt::representation(\"boolean\"))}}}} fn read_index()->Option<usize>{{Some({index})}} }}\n")),
             Shape::Integer(spec) => {
                 let domain = format!("{:?}", spec.domain.as_deref());
                 output.push_str(&format!("#[derive(Debug,Clone,PartialEq)] pub struct {type_name}(pub rt::BigInt); impl WireValue for {type_name} {{ fn write_wire(&self,cx:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{let value=rt::integer_encode(cx.profile,{domain},&self.0)?;cx.validate({index},&value)?;Ok(value)}} fn read_wire(cx:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{let value=value.into_value();Ok(Self(rt::integer_decode(cx.profile,{domain},value)?))}} fn read_index()->Option<usize>{{Some({index})}} }}\n"));
             }
-            Shape::Decimal(_) => output.push_str(&format!("#[derive(Debug,Clone,PartialEq)] pub struct {type_name}(pub String); impl WireValue for {type_name} {{ fn write_wire(&self,_:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{Ok(rt::JsonValue::Dec(self.0.clone()))}} fn read_wire(_:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{let value=value.into_value();match &value{{rt::JsonValue::Dec(value)=>Ok(Self(value.clone())),_=>Err(rt::representation(\"decimal\"))}}}} }}\n")),
+            Shape::Decimal(_) => output.push_str(&format!("#[derive(Debug,Clone,PartialEq)] pub struct {type_name}(pub String); impl WireValue for {type_name} {{ fn write_wire(&self,_:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{Ok(rt::JsonValue::Dec(self.0.clone()))}} fn read_wire(_:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{let value=value.into_value();match &value{{rt::JsonValue::Dec(value)=>Ok(Self(value.clone())),_=>Err(rt::representation(\"decimal\"))}}}} fn read_index()->Option<usize>{{Some({index})}} }}\n")),
             Shape::String(spec) => {
                 let write = spec.wrapper.as_ref().map_or(
                     "Ok(rt::JsonValue::Str(self.0.clone()))".to_owned(),
@@ -425,79 +480,104 @@ fn render_declarations(checked: &CheckedLibrary) -> Result<String, RenderFailure
                 for example in &spec.examples {
                     output.push_str(&format!("{example:?},"));
                 }
-                output.push_str(&format!("]}} }} impl WireValue for {type_name} {{ fn write_wire(&self,cx:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{{write}}} fn read_wire(cx:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{let value=value.into_value();{read}}} }}\n"));
+                output.push_str(&format!("]}} }} impl WireValue for {type_name} {{ fn write_wire(&self,cx:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{{write}}} fn read_wire(cx:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{let value=value.into_value();{read}}} fn read_index()->Option<usize>{{Some({index})}} }}\n"));
             }
-            Shape::Bytes(_) | Shape::RawBody { .. } => output.push_str(&format!("#[derive(Debug,Clone,PartialEq)] pub struct {type_name}(pub rt::Bytes); impl WireValue for {type_name} {{ fn write_wire(&self,cx:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{rt::bytes_encode(cx.profile,&self.0)}} fn read_wire(cx:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{let value=value.into_value();Ok(Self(rt::bytes_decode(cx.profile,value)?))}} }}\n")),
+            Shape::Bytes(_) | Shape::RawBody { .. } => output.push_str(&format!("#[derive(Debug,Clone,PartialEq)] pub struct {type_name}(pub rt::Bytes); impl WireValue for {type_name} {{ fn write_wire(&self,cx:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{rt::bytes_encode(cx.profile,&self.0)}} fn read_wire(cx:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{let value=value.into_value();Ok(Self(rt::bytes_decode(cx.profile,value)?))}} fn read_index()->Option<usize>{{Some({index})}} }}\n")),
             Shape::Product(product) => {
+                let allow_extras = matches!(product.extras, SignatureExtraMembers::Allow { .. });
+                let mut used_fields = std::collections::HashSet::new();
+                if allow_extras {
+                    used_fields.insert("extras".to_owned());
+                }
+                let field_names: Vec<String> = product
+                    .fields
+                    .iter()
+                    .map(|field| {
+                        unique_identifier(
+                            &mut used_fields,
+                            product_field_name(&field.wire_name, allow_extras),
+                        )
+                    })
+                    .collect();
                 output.push_str(&format!(
                     "#[derive(Debug,Clone,PartialEq)] pub struct {type_name} {{"
                 ));
-                for field in &product.fields {
-                    output.push_str(&format!(
-                        "pub {}:Option<rt::JsonValue>,",
-                        field_name(&field.wire_name)
-                    ));
+                for native in &field_names {
+                    output.push_str(&format!("pub {native}:Option<rt::JsonValue>,"));
                 }
-                if matches!(product.extras, SignatureExtraMembers::Allow { .. }) {
+                if allow_extras {
                     output.push_str("pub extras:Vec<(String,rt::JsonValue)>");
                 }
                 output.push_str("}\n");
                 output.push_str(&format!("impl WireValue for {type_name} {{ fn write_wire(&self,_:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{let mut members=vec![];"));
-                if matches!(product.extras, SignatureExtraMembers::Allow { .. }) {
+                if allow_extras {
                     output.push_str("members.extend(self.extras.clone());");
                 }
-                for field in &product.fields {
-                    let native = field_name(&field.wire_name);
+                for (field, native) in product.fields.iter().zip(&field_names) {
                     output.push_str(&format!(
                         "if let Some(value)=&self.{native}{{members.push(({:?}.into(),value.clone()));}}",
                         field.wire_name
                     ));
                 }
-                output.push_str("Ok(rt::JsonValue::Obj(members))} fn read_wire(cx:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{let value=value.into_value();let mut members=rt::object(value)?;");
-                for field in &product.fields {
+                output.push_str("Ok(rt::JsonValue::Obj(members))} fn read_wire(_cx:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{let value=value.into_value();let mut members=rt::object(value)?;");
+                for (field, native) in product.fields.iter().zip(&field_names) {
                     output.push_str(&format!(
-                        "let {}=match members.iter().position(|member|member.0=={:?}){{Some(index)=>Some(members.remove(index).1),None=>None}};",
-                        field_name(&field.wire_name),
+                        "let {native}=match members.iter().position(|member|member.0=={:?}){{Some(index)=>Some(members.remove(index).1),None=>None}};",
                         field.wire_name
                     ));
                 }
-                if matches!(product.extras, SignatureExtraMembers::Reject) {
+                if !allow_extras {
+                    if let Some(key) = tag_key.filter(|key| {
+                        !product.fields.iter().any(|field| field.wire_name == *key)
+                    }) {
+                        output.push_str(&format!(
+                            "members.retain(|member|member.0!={key:?});"
+                        ));
+                    }
                     output.push_str("if !members.is_empty(){return Err(rt::representation(\"unexpected member\"));}");
                 }
                 output.push_str("Ok(Self{");
-                for field in &product.fields {
-                    let native = field_name(&field.wire_name);
+                for native in &field_names {
                     output.push_str(&format!("{native},"));
                 }
-                if matches!(product.extras, SignatureExtraMembers::Allow { .. }) {
+                if allow_extras {
                     output.push_str("extras:members,");
                 }
                 output.push_str(&format!("}})}} fn read_index()->Option<usize>{{Some({index})}} }}\n"));
             }
-            Shape::Array(_) => output.push_str(&format!("#[derive(Debug,Clone,PartialEq)] pub struct {type_name}(pub Vec<rt::JsonValue>); impl WireValue for {type_name} {{ fn write_wire(&self,_:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{Ok(rt::JsonValue::Arr(self.0.clone()))}} fn read_wire(_:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{let value=value.into_value();match &value{{rt::JsonValue::Arr(values)=>Ok(Self(values.clone())),_=>Err(rt::representation(\"array\"))}}}} }}\n")),
+            Shape::Array(_) => output.push_str(&format!("#[derive(Debug,Clone,PartialEq)] pub struct {type_name}(pub Vec<rt::JsonValue>); impl WireValue for {type_name} {{ fn write_wire(&self,_:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{Ok(rt::JsonValue::Arr(self.0.clone()))}} fn read_wire(_:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{let value=value.into_value();match &value{{rt::JsonValue::Arr(values)=>Ok(Self(values.clone())),_=>Err(rt::representation(\"array\"))}}}} fn read_index()->Option<usize>{{Some({index})}} }}\n")),
             Shape::TaggedUnion(union) => {
+                let mut used_variants = std::collections::HashSet::new();
+                let variant_names: Vec<String> = union
+                    .branches
+                    .iter()
+                    .map(|branch| unique_identifier(&mut used_variants, name(&branch.wire_tag)))
+                    .collect();
                 output.push_str(&format!(
                     "#[derive(Debug,Clone,PartialEq)] pub enum {type_name} {{"
                 ));
-                for branch in &union.branches {
-                    output.push_str(&format!("{}(rt::JsonValue),", name(&branch.wire_tag)));
+                for variant in &variant_names {
+                    output.push_str(&format!("{variant}(rt::JsonValue),"));
                 }
-                output.push_str(&format!("}} impl WireValue for {type_name} {{ fn write_wire(&self,cx:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{match self{{"));
-                for branch in &union.branches {
-                    let variant = name(&branch.wire_tag);
-                    if branch.selector == BranchSelector::InternalTag {
-                        output.push_str(&format!("Self::{variant}(value)=>rt::with_member(&cx.profile.tag.as_ref().ok_or_else(||rt::representation(\"tag model\"))?.key,{:?},value.clone()),",branch.wire_tag));
-                    } else {
-                        output.push_str(&format!("Self::{variant}(value)=>Ok(value.clone()),"));
+                if union.branches.is_empty() {
+                    output.push_str(&format!("}} impl WireValue for {type_name} {{ fn write_wire(&self,_cx:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{match *self{{}}}} fn read_wire(_cx:&Context<'_>,_value:Checked)->Result<Self,rt::RuntimeFailure>{{Err(rt::representation(\"union branch\"))}} fn read_index()->Option<usize>{{Some({index})}} }}\n"));
+                } else {
+                    output.push_str(&format!("}} impl WireValue for {type_name} {{ fn write_wire(&self,cx:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{match self{{"));
+                    for (branch, variant) in union.branches.iter().zip(&variant_names) {
+                        if branch.selector == BranchSelector::InternalTag {
+                            output.push_str(&format!("Self::{variant}(value)=>rt::with_member(&cx.profile.tag.as_ref().ok_or_else(||rt::representation(\"tag model\"))?.key,{:?},value.clone()),",branch.wire_tag));
+                        } else {
+                            output.push_str(&format!("Self::{variant}(value)=>Ok(value.clone()),"));
+                        }
                     }
+                    output.push_str("}} fn read_wire(cx:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{let value=value.into_value();");
+                    for (branch, variant) in union.branches.iter().zip(&variant_names) {
+                        output.push_str(&format!("if rt::branch_selector_matches(cx.prepared().metadata(),&{}, {:?},&value){{return Ok(Self::{variant}(value));}}",selector_code(&branch.selector),branch.wire_tag));
+                    }
+                    output.push_str(&format!("Err(rt::representation(\"union branch\"))}} fn read_index()->Option<usize>{{Some({index})}} }}\n"));
                 }
-                output.push_str("}} fn read_wire(cx:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{let value=value.into_value();");
-                for branch in &union.branches {
-                    output.push_str(&format!("if rt::branch_selector_matches(cx.prepared().metadata(),&{}, {:?},&value){{return Ok(Self::{}(value));}}",selector_code(&branch.selector),branch.wire_tag,name(&branch.wire_tag)));
-                }
-                output.push_str("Err(rt::representation(\"union branch\"))} }\n");
             }
-            Shape::Sealed { tag, .. } => output.push_str(&format!("#[derive(Debug,Clone,PartialEq)] pub struct {type_name}(pub rt::JsonValue); impl WireValue for {type_name} {{ fn write_wire(&self,cx:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{rt::with_member(&cx.profile.tag.as_ref().ok_or_else(||rt::representation(\"tag model\"))?.key,{tag:?},self.0.clone())}} fn read_wire(_:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{let value=value.into_value();Ok(Self(value))}} }}\n")),
+            Shape::Sealed { tag, .. } => output.push_str(&format!("#[derive(Debug,Clone,PartialEq)] pub struct {type_name}(pub rt::JsonValue); impl WireValue for {type_name} {{ fn write_wire(&self,cx:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{rt::with_member(&cx.profile.tag.as_ref().ok_or_else(||rt::representation(\"tag model\"))?.key,{tag:?},self.0.clone())}} fn read_wire(_:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{let value=value.into_value();Ok(Self(value))}} fn read_index()->Option<usize>{{Some({index})}} }}\n")),
             Shape::Never => output.push_str(&format!("#[derive(Debug,Clone,PartialEq)] pub enum {type_name} {{}} impl WireValue for {type_name} {{ fn write_wire(&self,_:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{match *self{{}}}} fn read_wire(_:&Context<'_>,_:Checked)->Result<Self,rt::RuntimeFailure>{{Err(rt::representation(\"never\"))}} }}\n")),
             Shape::Alias { target } => output.push_str(&format!("pub type {type_name}={};\n", name(target))),
             Shape::Opaque { .. } => return Err(RenderFailure::UndefinedType(node.id.clone())),

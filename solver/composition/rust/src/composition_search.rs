@@ -200,14 +200,41 @@ fn replace_model_path(
     }
 }
 
+fn bounded_slot_samples(
+    prepared: &PreparedCompositionInput<'_>,
+    contract: &SlotContract,
+    limit: usize,
+) -> Vec<SlotValue> {
+    let mut values = Vec::new();
+    if limit == 0 {
+        return values;
+    }
+    let mut validator = prepared.validator();
+    find_accepted_slot_candidate(
+        &mut validator,
+        &prepared.input().bounds,
+        contract,
+        |value, within_bound| {
+            if within_bound {
+                values.push(value.clone());
+                if values.len() >= limit {
+                    return SlotCandidateControl::Accept;
+                }
+            }
+            SlotCandidateControl::Continue
+        },
+    );
+    values
+}
+
 fn refined_model_values(
     prepared: &PreparedCompositionInput<'_>,
     state: &SearchState,
     source: &AvailableValue,
     base: Vec<SlotValue>,
 ) -> Vec<SlotValue> {
-    let graph = prepared.graph();
     let bounds = &prepared.input().bounds;
+    let limit = bounds.binding_candidate_limit();
     let key = tag_key(prepared);
     let mut values = base;
     for fact in &state.facts {
@@ -216,29 +243,40 @@ fn refined_model_values(
         }
         let replacements = match (&fact.exact, &fact.refinement) {
             (Some(value), _) => vec![value.clone()],
-            (None, Some(contract)) => slot_samples(graph, bounds, contract).values,
+            (None, Some(contract)) => bounded_slot_samples(prepared, contract, limit),
             (None, None) => Vec::new(),
         };
-        let extended: Vec<SlotValue> = values
-            .iter()
-            .flat_map(|original| {
-                replacements.iter().filter_map(|replacement| {
-                    replace_model_path(&key, original, &fact.inspected.path, replacement)
-                })
-            })
-            .collect();
-        values.extend(extended);
         let mut validator = prepared.validator();
-        values = values
-            .into_iter()
+        let mut filtered: Vec<SlotValue> = values
+            .iter()
             .filter(|value| {
                 matches!(
                     validator.accepts_slot(&source.contract, borrowed_slot(value)),
                     ValueDecision::Accepted
                 )
             })
-            .take(bounds.binding_candidate_limit())
+            .take(limit)
+            .cloned()
             .collect();
+        'outer: for original in &values {
+            for replacement in &replacements {
+                if filtered.len() >= limit {
+                    break 'outer;
+                }
+                let Some(candidate) =
+                    replace_model_path(&key, original, &fact.inspected.path, replacement)
+                else {
+                    continue;
+                };
+                if matches!(
+                    validator.accepts_slot(&source.contract, borrowed_slot(&candidate)),
+                    ValueDecision::Accepted
+                ) {
+                    filtered.push(candidate);
+                }
+            }
+        }
+        values = filtered;
     }
     values
 }
@@ -262,9 +300,8 @@ fn model_candidates(
         let values = match supplied {
             Some(value) => vec![value],
             None => {
-                let base =
-                    slot_samples(prepared.graph(), &prepared.input().bounds, &source.contract)
-                        .values;
+                let sample_limit = limit.saturating_add(1);
+                let base = bounded_slot_samples(prepared, &source.contract, sample_limit);
                 refined_model_values(prepared, state, source, base)
             }
         };
@@ -274,18 +311,21 @@ fn model_candidates(
                 contract: source.contract.clone(),
             });
         }
-        let mut extended = Vec::new();
-        for model in &models {
+        if limit < models.len().saturating_mul(values.len()) {
+            obligations.push(UnresolvedObligation::BindingBoundExhausted);
+        }
+        let target_len = models.len().saturating_mul(values.len()).min(limit);
+        let mut extended = Vec::with_capacity(target_len);
+        'outer: for model in &models {
             for value in &values {
+                if extended.len() >= limit {
+                    break 'outer;
+                }
                 let mut next = model.clone();
                 next.push((source.producer.clone(), value.clone()));
                 extended.push(next);
             }
         }
-        if limit < extended.len() {
-            obligations.push(UnresolvedObligation::BindingBoundExhausted);
-        }
-        extended.truncate(limit);
         models = extended;
     }
     ModelCandidates {

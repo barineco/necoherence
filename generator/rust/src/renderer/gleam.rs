@@ -99,6 +99,7 @@ fn context_header(
 
 fn header(
     composition: bool,
+    needs_string: bool,
     basis_text: &str,
     exchange_text: &str,
     basis: &Value,
@@ -124,6 +125,9 @@ fn header(
     .iter()
     .map(|line| (*line).to_owned())
     .collect();
+    if needs_string {
+        lines.insert(3, "import gleam/string".to_owned());
+    }
     lines.splice(0..0, super::generated_header_lines("//"));
     lines.extend(context_header(
         composition,
@@ -182,7 +186,26 @@ pub(super) fn render_generation(
     }
     identifiers.extend(collisions::signatures(&definitions, &names)?);
     collisions::check(&identifiers)?;
-    let mut lines = header(composition, &expected_text, exchange_text, &basis)?;
+    let bytes_urlsafe = profile
+        .get("bytes_policy")
+        .and_then(|policy| policy.get("alphabet"))
+        .and_then(|alphabet| alphabet.get("tag"))
+        .and_then(Value::as_str)
+        == Some("UrlSafe");
+    let has_bytes = bytes_urlsafe
+        && named.iter().any(|(node, _)| {
+            node.get("shape")
+                .and_then(|shape| shape.get("tag"))
+                .and_then(Value::as_str)
+                .is_some_and(|kind| matches!(kind, "Bytes" | "RawBody"))
+        });
+    let mut lines = header(
+        composition,
+        has_bytes,
+        &expected_text,
+        exchange_text,
+        &basis,
+    )?;
     for (node, type_name) in &named {
         lines.extend(types::render_type(node, type_name, &names, profile)?);
     }

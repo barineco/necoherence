@@ -149,6 +149,7 @@ pub(super) fn field_identifier(text: &str) -> String {
     if matches!(
         name.as_str(),
         "extra"
+            | "KNOWN"
             | "wire"
             | "encode"
             | "decode"
@@ -160,6 +161,13 @@ pub(super) fn field_identifier(text: &str) -> String {
             | "outcomeId"
             | "embeddingId"
             | "_memberOrder"
+            | "getClass"
+            | "notify"
+            | "notifyAll"
+            | "wait"
+            | "hashCode"
+            | "finalize"
+            | "toString"
     ) {
         format!("field_{name}")
     } else {

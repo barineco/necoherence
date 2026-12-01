@@ -201,3 +201,67 @@ pub fn empty_source_certificates_are_accepted_by_the_checker_test() {
       )
   })
 }
+
+pub fn string_format_choice_and_finite_inclusion_test() {
+  let did_rule = types.Literal("did:a")
+  let handle_rule = types.Literal("alice.test")
+  let at_id_rule = types.Choice([did_rule, handle_rule])
+  let base_graph = graph()
+  let profile =
+    types.SemanticProfile(..base_graph.profile, format_bindings: [
+      types.FormatBinding("did", base_graph.profile.reference, did_rule),
+      types.FormatBinding("handle", base_graph.profile.reference, handle_rule),
+      types.FormatBinding(
+        "at-identifier",
+        base_graph.profile.reference,
+        at_id_rule,
+      ),
+    ])
+  let plain = support.string_spec(None)
+  let custom =
+    types.SemanticGraph(..base_graph, profile: profile, nodes: [
+      support.node("plain", types.StringShape(plain)),
+      support.node(
+        "did",
+        types.StringShape(
+          types.StringSpec(..plain, format: Some(types.NamedFormat("did"))),
+        ),
+      ),
+      support.node(
+        "at-id",
+        types.StringShape(
+          types.StringSpec(
+            ..plain,
+            format: Some(types.NamedFormat("at-identifier")),
+          ),
+        ),
+      ),
+      support.node(
+        "const-did",
+        types.StringShape(types.StringSpec(..plain, const_value: Some("did:a"))),
+      ),
+    ])
+  let prepared = validation.prepare(custom)
+  list.each(
+    [#("did", "at-id"), #("did", "plain"), #("const-did", "at-id")],
+    fn(pair) {
+      let #(source, destination) = pair
+      let assert inclusion.Compatible(certificate) =
+        inclusion.check_assignable(
+          prepared,
+          present(source),
+          present(destination),
+          64,
+        )
+      let assert Ok(_) =
+        inclusion.verify_inclusion(
+          prepared,
+          present(source),
+          present(destination),
+          certificate,
+        )
+    },
+  )
+  let assert inclusion.Incompatible(_) =
+    inclusion.check_assignable(prepared, present("at-id"), present("did"), 64)
+}

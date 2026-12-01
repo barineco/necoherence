@@ -21,6 +21,14 @@ const RESERVED: &[&str] = &[
     "Progressed",
     "Rejected",
     "Admission",
+    "Initialized",
+    "InitializeResult",
+    "InitializeRejected",
+    "ResumeResult",
+    "ResumeRejected",
+    "Decoder",
+    "Encoder",
+    "Codec",
 ];
 
 const HELPERS: &[&str] = &[
@@ -33,7 +41,7 @@ const HELPERS: &[&str] = &[
     "  private static WireValue tagged(WireValue reference,WireValue value, String tag) throws ValueRejection { ObjectValue object=(ObjectValue)value; WireValue previous=object.get($TAG$); if(previous != null && !new StringValue(tag).equals(previous)) throw new ValueRejection(reference,List.of(SemanticValues.variant(\"Field\",new StringValue($TAG$))),SimpleValueCondition.INVALID_TAG,List.of(),new Present<>(necoherence.semantic.WireJson.fromWire(previous))); if(previous != null) return value; return SemanticValues.withMember($TAG$,tag,value); }",
     "  private static void put(List<Member> fields,String key,Slot<WireValue> value) { if(value instanceof Present<WireValue> present) fields.add(new Member(key,present.value())); else if(value instanceof NullSlot<WireValue>) fields.add(new Member(key,new NullValue())); }",
     "  private static Map<String,WireValue> extras(ObjectValue value,Set<String> known) { Map<String,WireValue> result=new LinkedHashMap<>(); for(Member member:value.members()) if(!known.contains(member.key())) result.put(member.key(),member.value()); return result; }",
-    "  private static Map<String,WireValue> copyExtra(Map<String,WireValue> value,Set<String> known,WireValue reference) throws ValueRejection { Map<String,WireValue> result=new LinkedHashMap<>(); for(var entry:nonNull(value,reference,List.of()).entrySet()){ List<WireValue> path=List.of(SemanticValues.variant(\"Field\",new StringValue(entry.getKey()))); if(known.contains(entry.getKey())) throw new ValueRejection(reference,path,new UnexpectedField(entry.getKey()),List.of(),new Present<>(necoherence.semantic.WireJson.fromWire(entry.getValue()))); result.put(entry.getKey(),nonNull(entry.getValue(),reference,path)); } return Collections.unmodifiableMap(result); }",
+    "  private static Map<String,WireValue> copyExtra(Map<String,WireValue> value,Set<String> known,WireValue reference) throws ValueRejection { Map<String,WireValue> result=new LinkedHashMap<>(); for(var entry:nonNull(value,reference,List.of()).entrySet()){ List<WireValue> path=List.of(SemanticValues.variant(\"Field\",new StringValue(entry.getKey()))); WireValue item=nonNull(entry.getValue(),reference,path); if(known.contains(entry.getKey())) throw new ValueRejection(reference,path,new UnexpectedField(entry.getKey()),List.of(),new Present<>(necoherence.semantic.WireJson.fromWire(item))); result.put(entry.getKey(),item); } return Collections.unmodifiableMap(result); }",
     "  private static WireValue bytesWire(Bytes value) { return $RUNTIME$.CONTEXT.encodeBytes(value); }",
 ];
 
@@ -119,7 +127,11 @@ impl Emitter {
         }
         let library_definitions = list(&model.library, "definitions")?.to_vec();
         let mut definitions = Vec::new();
+        let mut seen_definitions = HashSet::new();
         for entry in &model.entrypoints {
+            if !seen_definitions.insert(entry.clone()) {
+                continue;
+            }
             let definition = library_definitions
                 .iter()
                 .find(|candidate| candidate.get("id").and_then(Value::as_str) == Some(entry))
@@ -346,7 +358,7 @@ impl Emitter {
 
     pub(super) fn payload<'v>(&self, shape: &'v Value) -> Result<&'v Value> {
         match tag(shape)? {
-            "Alias" | "Sealed" => field(shape, "fields"),
+            "Alias" | "Sealed" | "RawBody" | "Opaque" => field(shape, "fields"),
             _ => field(shape, "value"),
         }
     }
@@ -655,11 +667,7 @@ impl Emitter {
             "Integer" => format!("{rt}.CONTEXT.integerValue({type_ref},{value})"),
             "Decimal" => format!("((DecimalValue){value}).text()"),
             "String" => format!("{rt}.CONTEXT.decodeText({type_ref},{value})"),
-            "Bytes" => format!("{rt}.CONTEXT.bytes(checked,{value})"),
-            "RawBody" => format!(
-                "new RawBody({},{rt}.CONTEXT.bytes(checked,{value}))",
-                quote(text(self.payload(shape)?, "encoding")?)
-            ),
+            "Bytes" | "RawBody" => format!("{rt}.CONTEXT.bytes(checked,{value})"),
             "Unit" => "Unit.VALUE".to_owned(),
             _ => value.to_owned(),
         })
@@ -673,8 +681,7 @@ impl Emitter {
             "Integer" => self.integer_wire(ty, value)?,
             "Decimal" => format!("new DecimalValue({value})"),
             "String" => format!("{rt}.CONTEXT.encodeText({type_ref},{value})"),
-            "Bytes" => format!("{rt}.bytesWire({value})"),
-            "RawBody" => format!("{rt}.write{ty}({value})"),
+            "Bytes" | "RawBody" => format!("{rt}.bytesWire({value})"),
             "Unit" => "new NullValue()".to_owned(),
             _ => value.to_owned(),
         })
@@ -804,7 +811,11 @@ impl Emitter {
             false,
             true,
         )?;
-        line(&mut self.out, &format!("    public static {name} of({}) throws ValueRejection {{ extra={rt}.copyExtra(extra,KNOWN,{type_ref}); {name} result=new {name}({}); {rt}.CONTEXT.validate({type_ref},result.rawWire()); return result; }}", parameters(&fields), arguments(&fields)));
+        let mut local = "result".to_owned();
+        while fields.iter().any(|field| field.name == local) {
+            local.push('_');
+        }
+        line(&mut self.out, &format!("    public static {name} of({}) throws ValueRejection {{ extra={rt}.copyExtra(extra,KNOWN,{type_ref}); {name} {local}=new {name}({}); {rt}.CONTEXT.validate({type_ref},{local}.rawWire()); return {local}; }}", parameters(&fields), arguments(&fields)));
         let (_, known) = fields
             .split_last()
             .ok_or_else(|| emission("product fields"))?;
@@ -813,18 +824,22 @@ impl Emitter {
         let reads: Vec<String> = fields.iter().map(|field| field.read.clone()).collect();
         line(&mut self.out, &format!("    private static {name} decoded(necoherence.semantic.Checked checked,WireValue value) throws ValueRejection {{ ObjectValue object=(ObjectValue)value; return new {name}({},object.members().stream().map(Member::key).toList()); }}", reads.join(",")));
         self.common_decode(&name, ty)?;
-        line(&mut self.out, "    private WireValue rawWire() throws ValueRejection { List<Member> fields=new ArrayList<>();");
+        let mut list_local = "_fields".to_owned();
+        while fields.iter().any(|field| field.name == list_local) {
+            list_local.push('_');
+        }
+        line(&mut self.out, &format!("    private WireValue rawWire() throws ValueRejection {{ List<Member> {list_local}=new ArrayList<>();"));
         for field in known {
             line(
                 &mut self.out,
                 &format!(
-                    "      {rt}.put(fields,{},{});",
+                    "      {rt}.put({list_local},{},{});",
                     quote(&field.wire),
                     field.write
                 ),
             );
         }
-        line(&mut self.out, "      for(var entry:extra.entrySet()) fields.add(new Member(entry.getKey(),entry.getValue())); return SemanticValues.orderedObject(fields,_memberOrder); }");
+        line(&mut self.out, &format!("      for(var entry:extra.entrySet()) {list_local}.add(new Member(entry.getKey(),entry.getValue())); return SemanticValues.orderedObject({list_local},_memberOrder); }}"));
         self.common_encode(ty)?;
         line(&mut self.out, "  }");
         Ok(())
@@ -950,7 +965,27 @@ impl Emitter {
         let type_ref = self.type_ref(ty);
         let item_contract = field(self.payload(self.shape(ty)?)?, "item")?;
         let item = self.index_of(text(field(item_contract, "type_ref")?, "definition_name")?)?;
-        let item_type = self.storage(item)?;
+        let nullable = flag(item_contract, "nullable")?;
+        let item_storage = self.storage(item)?;
+        let item_type = if nullable {
+            format!("Nullable<{item_storage}>")
+        } else {
+            item_storage.clone()
+        };
+        let item_read = if nullable {
+            format!(
+                "item instanceof NullValue ? new Null<>() : new NonNull<>({rt}.read{item}(checked,item))"
+            )
+        } else {
+            format!("{rt}.read{item}(checked,item)")
+        };
+        let item_write = if nullable {
+            format!(
+                "item instanceof Null<{item_storage}> ? new NullValue() : {rt}.write{item}(((NonNull<{item_storage}>)item).value())"
+            )
+        } else {
+            format!("{rt}.write{item}(item)")
+        };
         line(
             &mut self.out,
             &format!("  public static final class {name} {{"),
@@ -961,13 +996,13 @@ impl Emitter {
         );
         line(&mut self.out, &format!("    private {name}(List<{item_type}> items) throws ValueRejection {{ {rt}.nonNull(items,{type_ref},List.of()); for(int i=0;i<items.size();i++) {rt}.nonNull(items.get(i),{type_ref},List.of(SemanticValues.variant(\"Index\",new StringValue(Integer.toString(i))))); this.items=List.copyOf(items); }}"));
         line(&mut self.out, &format!("    public static {name} of(List<{item_type}> items) throws ValueRejection {{ {name} result=new {name}(items); {rt}.CONTEXT.validate({type_ref},result.rawWire()); return result; }}"));
-        line(&mut self.out, &format!("    private static {name} decoded(necoherence.semantic.Checked checked,WireValue value) throws ValueRejection {{ List<{item_type}> items=new ArrayList<>(); for(WireValue item:((ArrayValue)value).items()) items.add({rt}.read{item}(checked,item)); return new {name}(items); }}"));
+        line(&mut self.out, &format!("    private static {name} decoded(necoherence.semantic.Checked checked,WireValue value) throws ValueRejection {{ List<{item_type}> items=new ArrayList<>(); for(WireValue item:((ArrayValue)value).items()) items.add({item_read}); return new {name}(items); }}"));
         self.common_decode(&name, ty)?;
         line(
             &mut self.out,
             &format!("    public List<{item_type}> items() {{ return items; }}"),
         );
-        line(&mut self.out, &format!("    private WireValue rawWire() throws ValueRejection {{ List<WireValue> values=new ArrayList<>(); for({item_type} item:items) values.add({rt}.write{item}(item)); return new ArrayValue(values); }}"));
+        line(&mut self.out, &format!("    private WireValue rawWire() throws ValueRejection {{ List<WireValue> values=new ArrayList<>(); for({item_type} item:items) values.add({item_write}); return new ArrayValue(values); }}"));
         self.common_encode(ty)?;
         line(&mut self.out, "  }");
         Ok(())
@@ -978,6 +1013,19 @@ impl Emitter {
         let rt = self.runtime_name.clone();
         let type_ref = self.type_ref(ty);
         let branches = list(self.payload(self.shape(ty)?)?, "branches")?.to_vec();
+        if branches.is_empty() {
+            line(
+                &mut self.out,
+                &format!("  public static final class {name} {{"),
+            );
+            line(&mut self.out, &format!("    private {name}() {{}}"));
+            line(&mut self.out, &format!("    private WireValue rawWire() throws ValueRejection {{ throw new ValueRejection({type_ref},List.of(),SimpleValueCondition.NO_BRANCH_SELECTED,List.of(),new NullSlot<>()); }}"));
+            line(&mut self.out, &format!("    private static {name} decoded(necoherence.semantic.Checked checked,WireValue value) throws ValueRejection {{ throw new ValueRejection({type_ref},List.of(),SimpleValueCondition.NO_BRANCH_SELECTED,List.of(),new Present<>(necoherence.semantic.WireJson.fromWire(value))); }}"));
+            self.common_decode(&name, ty)?;
+            self.common_encode(ty)?;
+            line(&mut self.out, "  }");
+            return Ok(());
+        }
         let mut variants = Vec::new();
         for index in 0..branches.len() {
             let variant = format!("{name}Branch{index}");

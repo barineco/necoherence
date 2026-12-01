@@ -168,26 +168,111 @@ impl Graph {
     }
 }
 
-fn library_type(node: &Value) -> Result<String> {
+fn integer_exact_tags(profile: &Value, domain: Option<&str>) -> Vec<&'static str> {
+    let name = match domain {
+        Some(name) => Some(name),
+        None => profile
+            .get("default_integer_domain")
+            .and_then(Value::as_str),
+    };
+    let binding = name.and_then(|target| {
+        profile
+            .get("integer_domains")
+            .and_then(Value::as_array)
+            .and_then(|domains| {
+                domains
+                    .iter()
+                    .find(|candidate| candidate.get("name").and_then(Value::as_str) == Some(target))
+            })
+    });
+    let mut tags = Vec::new();
+    for form in binding
+        .and_then(|value| value.get("forms"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let mapped = match form.get("tag").and_then(Value::as_str) {
+            Some("Number") => Some("Integer"),
+            Some("IntegralDecimal") => Some("Decimal"),
+            Some("DecimalString") => Some("String"),
+            _ => None,
+        };
+        if let Some(tag_name) = mapped {
+            if !tags.contains(&tag_name) {
+                tags.push(tag_name);
+            }
+        }
+    }
+    if tags.is_empty() {
+        tags.push("Integer");
+    }
+    tags
+}
+
+fn library_type(profile: &Value, node: &Value) -> Result<String> {
     let shape = field(node, "shape")?;
     if tag(shape)? == "Alias" {
         return Ok(type_name(text(field(shape, "fields")?, "target")?));
     }
-    let mapped = match tag(shape)? {
-        "Boolean" => "Bool",
-        "Integer" => "Integer",
-        "Decimal" => "Decimal",
-        "String" => "String",
-        "Unit" => "Null",
-        "Array" => "Array",
-        "Product" | "TaggedUnion" | "Sealed" => "Object",
-        "Bytes" | "RawBody" => "String",
-        _ => return Ok("V.ExactJson".to_owned()),
-    };
-    Ok(format!(
-        "Extract<V.ExactJson, {{ readonly tag: {} }}>",
-        js(mapped)
-    ))
+    let bytes_wrapped = profile
+        .get("bytes_policy")
+        .and_then(|policy| policy.get("wrapper"))
+        .and_then(Value::as_str)
+        .is_some();
+    match tag(shape)? {
+        "Boolean" => Ok("Extract<V.ExactJson, { readonly tag: \"Bool\" }>".to_owned()),
+        "Integer" => {
+            let domain = field(shape, "value")?.get("domain").and_then(Value::as_str);
+            let union = integer_exact_tags(profile, domain)
+                .into_iter()
+                .map(js)
+                .collect::<Vec<_>>()
+                .join(" | ");
+            Ok(format!("Extract<V.ExactJson, {{ readonly tag: {union} }}>"))
+        }
+        "Decimal" => Ok("Extract<V.ExactJson, { readonly tag: \"Decimal\" }>".to_owned()),
+        "String" => {
+            let wrapped = field(shape, "value")?
+                .get("wrapper")
+                .and_then(Value::as_str)
+                .is_some();
+            let mapped = if wrapped { "Object" } else { "String" };
+            Ok(format!(
+                "Extract<V.ExactJson, {{ readonly tag: {} }}>",
+                js(mapped)
+            ))
+        }
+        "Unit" => Ok("Extract<V.ExactJson, { readonly tag: \"Null\" }>".to_owned()),
+        "Array" => Ok("Extract<V.ExactJson, { readonly tag: \"Array\" }>".to_owned()),
+        "Product" | "Sealed" => Ok("Extract<V.ExactJson, { readonly tag: \"Object\" }>".to_owned()),
+        "TaggedUnion" => {
+            let branches = list(field(shape, "value")?, "branches")?;
+            let all_object_tagged = !branches.is_empty()
+                && branches.iter().all(|branch| {
+                    matches!(
+                        branch
+                            .get("selector")
+                            .and_then(|s| s.get("tag"))
+                            .and_then(Value::as_str),
+                        Some("InternalTag" | "MemberShape")
+                    )
+                });
+            if all_object_tagged {
+                Ok("Extract<V.ExactJson, { readonly tag: \"Object\" }>".to_owned())
+            } else {
+                Ok("V.ExactJson".to_owned())
+            }
+        }
+        "Bytes" | "RawBody" => {
+            let mapped = if bytes_wrapped { "Object" } else { "String" };
+            Ok(format!(
+                "Extract<V.ExactJson, {{ readonly tag: {} }}>",
+                js(mapped)
+            ))
+        }
+        _ => Ok("V.ExactJson".to_owned()),
+    }
 }
 
 fn ports(contract_list: &[Value]) -> Result<Vec<Value>> {
@@ -333,12 +418,13 @@ pub(super) fn render_generation(
         js(runtime),
         header = super::generated_header("//")
     );
+    let profile = field(&library, "profile")?;
     for node in list(&library, "nodes")? {
         let id = text(node, "id")?;
         out.push_str(&format!(
             "export type {t} = {e};\nexport const {t}Codec = new S.SignatureCodec<{t}>(checkedLibrary, {j});\n",
             t = type_name(id),
-            e = library_type(node)?,
+            e = library_type(profile, node)?,
             j = js(id)
         ));
     }

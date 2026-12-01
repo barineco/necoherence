@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: 2026 barineco
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use super::identifiers::{lower, lower_identifier, ref_name, upper_identifier, Names};
+use super::identifiers::{
+    lower, lower_identifier, product_field_identifier, ref_name, upper_identifier, Names,
+};
 use super::types::default_literal;
 use super::wire::{field, list, tag, text, Result};
 use crate::renderer::RenderFailure;
@@ -83,7 +85,7 @@ pub(super) fn concrete(named: &[(&Value, String)]) -> Result<Vec<Identifier>> {
                     push(
                         &mut out,
                         Namespace::Label(payload.clone()),
-                        lower_identifier(text(member, "wire_name")?, "field"),
+                        product_field_identifier(text(member, "wire_name")?),
                         origin,
                     );
                 }
@@ -99,6 +101,9 @@ pub(super) fn concrete(named: &[(&Value, String)]) -> Result<Vec<Identifier>> {
                     push(&mut out, Namespace::Constructor, identifier.clone(), origin);
                     push(&mut out, Namespace::Label(identifier), "value", origin);
                 }
+            }
+            "Never" => {
+                push(&mut out, Namespace::Type, payload.clone(), origin);
             }
             _ => {}
         }
@@ -208,7 +213,13 @@ pub(super) fn execution(problem: &Value) -> Result<Vec<Identifier>> {
         }
         providers.push((types, constructors, values));
     }
-    for name in ["Providers", "Arguments", "CompositionResult", "RunProgress"] {
+    for name in [
+        "Providers",
+        "Arguments",
+        "CompositionResult",
+        "RunProgress",
+        "StartFailure",
+    ] {
         push(&mut out, Namespace::Type, name, origin);
     }
     for name in [
@@ -217,6 +228,7 @@ pub(super) fn execution(problem: &Value) -> Result<Vec<Identifier>> {
         "Success",
         "Completed",
         "Pending",
+        "Execution",
         "CompositionAbsent",
     ] {
         push(&mut out, Namespace::Constructor, name, origin);
@@ -224,6 +236,10 @@ pub(super) fn execution(problem: &Value) -> Result<Vec<Identifier>> {
     for name in [
         "embedded_basis",
         "embedded_generation",
+        "embedded_composition_wire",
+        "embedded_composition",
+        "embedded_problem",
+        "embedded_causes",
         "provider_list",
         "argument_list",
         "decode_result",
@@ -333,7 +349,7 @@ pub(super) fn signatures(definitions: &[Value], names: &Names) -> Result<Vec<Ide
                     format!("decode_{name}_outcome"),
                 ];
                 if http {
-                    values.push(format!("call_{name}"));
+                    values.push(format!("prepare_{name}"));
                 }
                 for value in values {
                     push(&mut out, Namespace::Value, value, origin);

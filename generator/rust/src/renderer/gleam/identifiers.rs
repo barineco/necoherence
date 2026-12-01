@@ -88,7 +88,7 @@ pub(super) fn upper_identifier(identity: &str, role: &str) -> String {
         .iter()
         .map(|token| upper_token(token))
         .collect();
-    if rendered.starts_with(|character: char| character.is_ascii_digit()) {
+    if rendered.is_empty() || rendered.starts_with(|character: char| character.is_ascii_digit()) {
         format!("{role}{rendered}")
     } else {
         rendered
@@ -126,12 +126,23 @@ pub(super) fn lower_identifier(identity: &str, role: &str) -> String {
         .map(|token| lower(token))
         .collect::<Vec<_>>()
         .join("_");
-    if rendered.starts_with(|character: char| character.is_ascii_digit())
+    if rendered.is_empty() {
+        role.to_owned()
+    } else if rendered.starts_with(|character: char| character.is_ascii_digit())
         || GLEAM_KEYWORDS.contains(&rendered.as_str())
     {
         format!("{role}_{rendered}")
     } else {
         rendered
+    }
+}
+
+pub(super) fn product_field_identifier(wire: &str) -> String {
+    let name = lower_identifier(wire, "field");
+    if name == "extras" {
+        "field_extras".to_owned()
+    } else {
+        name
     }
 }
 

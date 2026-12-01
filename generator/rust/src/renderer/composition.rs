@@ -97,20 +97,43 @@ fn completion_predicate(
     context: &CheckedSignatureGeneration,
     signature: &FunctionSignature,
 ) -> Result<String> {
-    let FunctionForm::Operation(reference) = &signature.form else {
-        return Err(invalid("HTTP provider is not an operation"));
-    };
-    let definition = context
-        .input()
-        .signatures
-        .definitions
+    let composition = context
+        .composition()
+        .ok_or_else(|| invalid("composition is absent"))?;
+    let mut allowed: Vec<String> = signature
+        .outcomes
         .iter()
-        .find(|definition| definition.id == reference.name.as_ref())
-        .ok_or_else(|| invalid("HTTP operation contract is absent"))?;
-    let SignatureDefinitionShape::Operation(operation) = &definition.shape else {
-        return Err(invalid("HTTP provider contract is not an operation"));
-    };
-    Ok(super::operation_completion_predicate(operation))
+        .filter(|outcome| {
+            outcome.form == OutcomeForm::DeclaredFailure
+                && composition.causes.iter().any(|binding| {
+                    binding.function == signature.reference
+                        && binding.outcome == outcome.id
+                        && matches!(
+                            binding.cause,
+                            necoherence::type_signatures::OutcomeCause::ExternalCondition { .. }
+                        )
+                })
+        })
+        .map(|outcome| format!("outcome.0=={:?}", outcome.id.0))
+        .collect();
+    if allowed.is_empty() {
+        let FunctionForm::Operation(reference) = &signature.form else {
+            return Err(invalid("HTTP provider is not an operation"));
+        };
+        let definition = context
+            .input()
+            .signatures
+            .definitions
+            .iter()
+            .find(|definition| definition.id == reference.name.as_ref())
+            .ok_or_else(|| invalid("HTTP operation contract is absent"))?;
+        let SignatureDefinitionShape::Operation(operation) = &definition.shape else {
+            return Err(invalid("HTTP provider contract is not an operation"));
+        };
+        return Ok(super::operation_completion_predicate(operation));
+    }
+    allowed.push("false".to_owned());
+    Ok(allowed.join("||"))
 }
 
 fn render_function(output: &mut String, signature: &FunctionSignature, index: usize) -> Result<()> {

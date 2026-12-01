@@ -9,7 +9,7 @@ use necoherence::semantic_exchange::{encode_type_signatures, Wire};
 use necoherence::signature_admission::CheckedSignatureGeneration;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use syntax::{
     dict_literal, digest, identifier, json_literal, json_tuple_literal, optional_text_literal,
     qualified, text_literal, title, tuple_literal,
@@ -122,14 +122,30 @@ struct Member {
     contract: Value,
 }
 
+fn unique_attribute(used: &mut HashSet<String>, base: String) -> String {
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let mut index = 1usize;
+    loop {
+        let candidate = format!("{base}_{index}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        index += 1;
+    }
+}
+
 fn members(spec: &Value) -> Result<Vec<Member>> {
+    let mut used = HashSet::new();
     list(spec, "fields")?
         .iter()
         .map(|member| {
             let wire = text(member, "wire_name")?;
+            let attribute = unique_attribute(&mut used, identifier(wire));
             Ok(Member {
                 wire: wire.to_owned(),
-                attribute: identifier(wire),
+                attribute,
                 contract: field(member, "slot")?.clone(),
             })
         })
@@ -212,7 +228,7 @@ struct Emitter<'a> {
     composition: Option<&'a Value>,
     names: Vec<(String, String)>,
     shapes: HashMap<String, &'a Value>,
-    sealed: HashMap<String, (String, String, Vec<Member>)>,
+    sealed: HashMap<String, (String, String, Vec<Member>, bool)>,
     unions: HashMap<String, Vec<String>>,
     entry_values: Vec<(String, String)>,
     entry_shapes: Vec<(String, (String, String))>,
@@ -265,7 +281,7 @@ impl<'a> Emitter<'a> {
         Ok(format!("{prefix}{}", self.name(identity)?))
     }
 
-    fn sealed_entry(&self, identity: &str) -> Result<(String, String, Vec<Member>)> {
+    fn sealed_entry(&self, identity: &str) -> Result<(String, String, Vec<Member>, bool)> {
         self.sealed
             .get(identity)
             .cloned()
@@ -328,7 +344,7 @@ impl<'a> Emitter<'a> {
         ))
     }
 
-    fn integer_bearing(&self, identity: &str, seen: &[String]) -> Result<bool> {
+    fn needs_codec(&self, identity: &str, seen: &[String]) -> Result<bool> {
         if seen.iter().any(|entry| entry == identity) {
             return Ok(false);
         }
@@ -341,25 +357,29 @@ impl<'a> Emitter<'a> {
         let mut seen = seen.to_vec();
         seen.push(identity.to_owned());
         match tag(shape)? {
-            "Integer" => Ok(true),
-            "Product" => {
-                for member in members(spec)? {
-                    if self.integer_bearing(type_id(&member.contract)?, &seen)? {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
-            }
-            "Array" => self.integer_bearing(text(field(spec, "item")?, "type_id")?, &seen),
-            "Alias" => self.integer_bearing(text(spec, "target")?, &seen),
-            "TaggedUnion" => {
-                for branch in list(spec, "branches")? {
-                    if self.integer_bearing(text(branch, "target")?, &seen)? {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
-            }
+            "Integer" | "Bytes" | "RawBody" | "Product" | "Sealed" | "TaggedUnion" => Ok(true),
+            "String" => Ok(spec.get("wrapper").and_then(Value::as_str).is_some()),
+            "Array" => self.needs_codec(text(field(spec, "item")?, "type_id")?, &seen),
+            "Alias" => self.needs_codec(text(spec, "target")?, &seen),
+            _ => Ok(false),
+        }
+    }
+
+    fn is_unit(&self, identity: &str, seen: &[String]) -> Result<bool> {
+        if seen.iter().any(|entry| entry == identity) {
+            return Ok(false);
+        }
+        let shape = self
+            .shapes
+            .get(identity)
+            .copied()
+            .ok_or_else(|| invalid("generated shape"))?;
+        let spec = payload(shape);
+        let mut seen = seen.to_vec();
+        seen.push(identity.to_owned());
+        match tag(shape)? {
+            "Unit" => Ok(true),
+            "Alias" => self.is_unit(text(spec, "target")?, &seen),
             _ => Ok(false),
         }
     }
@@ -367,7 +387,7 @@ impl<'a> Emitter<'a> {
     fn field_read(&self, wire: &str, contract: &Value) -> Result<String> {
         let read = format!("value.get({})", text_literal(wire));
         let identity = type_id(contract)?;
-        if !self.integer_bearing(identity, &[])? {
+        if !self.needs_codec(identity, &[])? {
             return Ok(read);
         }
         Ok(format!(
@@ -379,7 +399,7 @@ impl<'a> Emitter<'a> {
     fn field_write(&self, attribute: &str, contract: &Value) -> Result<String> {
         let write = format!("value.{attribute}");
         let identity = type_id(contract)?;
-        if !self.integer_bearing(identity, &[])? {
+        if !self.needs_codec(identity, &[])? {
             return Ok(write);
         }
         Ok(format!(
@@ -390,13 +410,32 @@ impl<'a> Emitter<'a> {
 
     fn branch_function(&self, branch: &Value, prefix: &str) -> Result<String> {
         let target = text(branch, "target")?;
-        if !self.integer_bearing(target, &[])? {
+        if !self.needs_codec(target, &[])? {
             return Ok("lambda value: value".to_owned());
         }
         Ok(format!(
             "lambda value: {}(value)",
             self.child_function(target, prefix)?
         ))
+    }
+
+    fn branch_encoder(&self, branch: &Value) -> Result<String> {
+        let target = text(branch, "target")?;
+        let encoded = if self.needs_codec(target, &[])? {
+            format!("{}(value)", self.child_function(target, "encode_")?)
+        } else {
+            "value".to_owned()
+        };
+        if tag(field(branch, "selector")?)? == "InternalTag" {
+            let tag_key = text(field(self.profile, "tag")?, "key")?;
+            let wire_tag = text(branch, "wire_tag")?;
+            return Ok(format!(
+                "lambda value: withMember({}, {}, {encoded})",
+                text_literal(tag_key),
+                text_literal(wire_tag)
+            ));
+        }
+        Ok(format!("lambda value: {encoded}"))
     }
 
     fn validate_and_return(&mut self, identity_literal: &str) {
@@ -441,13 +480,15 @@ impl<'a> Emitter<'a> {
                         .iter()
                         .find(|form| form.get("tag").and_then(Value::as_str) == Some(form_tag))
                         .ok_or_else(|| invalid("generated sealed form"))?;
+                    let mut used = HashSet::new();
                     let fields = list(form, "fields")?
                         .iter()
                         .map(|item| {
                             let key = text(item, "key")?;
+                            let attribute = unique_attribute(&mut used, identifier(key));
                             Ok(Member {
                                 wire: key.to_owned(),
-                                attribute: identifier(key),
+                                attribute,
                                 contract: json!({
                                     "required": flag(item, "required")?,
                                     "nullable": false,
@@ -455,6 +496,7 @@ impl<'a> Emitter<'a> {
                             })
                         })
                         .collect::<Result<Vec<Member>>>()?;
+                    let allow_extras = tag(field(form, "extras")?)? == "Any";
                     self.push("@dataclass(frozen=True, slots=True, kw_only=True)");
                     self.push(format!("class {name}:"));
                     for member in &fields {
@@ -465,26 +507,36 @@ impl<'a> Emitter<'a> {
                         };
                         self.push(format!("    {}: object{default}", member.attribute));
                     }
-                    if fields.is_empty() {
+                    if allow_extras {
+                        self.push("    extras: tuple[tuple[str, object], ...] = ()");
+                    } else if fields.is_empty() {
                         self.push("    pass");
                     }
                     self.push("");
                     let key = text(model, "key")?.to_owned();
-                    self.sealed
-                        .insert(identity.clone(), (key, form_tag.to_owned(), fields));
+                    self.sealed.insert(
+                        identity.clone(),
+                        (key, form_tag.to_owned(), fields, allow_extras),
+                    );
                 }
                 "TaggedUnion" => {
                     let mut variants = Vec::new();
+                    let mut used_variants = HashSet::new();
                     for branch in list(spec, "branches")? {
-                        let variant =
+                        let candidate =
                             format!("{name}_{}", title(&identifier(text(branch, "wire_tag")?)));
+                        let variant = unique_attribute(&mut used_variants, candidate);
                         self.push("@dataclass(frozen=True, slots=True)");
                         self.push(format!("class {variant}:"));
                         self.push("    value: object");
                         self.push("");
                         variants.push(variant);
                     }
-                    self.push(format!("{name} = {}", variants.join(" | ")));
+                    if variants.is_empty() {
+                        self.push(format!("{name} = Uninhabited"));
+                    } else {
+                        self.push(format!("{name} = {}", variants.join(" | ")));
+                    }
                     self.push("");
                     self.unions.insert(identity.clone(), variants);
                 }
@@ -512,7 +564,7 @@ impl<'a> Emitter<'a> {
         let name = self.name(identity)?.to_owned();
         let kind = tag(shape)?.to_owned();
         let spec = payload(shape);
-        let integer_bearing = self.integer_bearing(identity, &[])?;
+        let needs_codec = self.needs_codec(identity, &[])?;
         let identity_literal = text_literal(identity);
         let wrapper = spec
             .get("wrapper")
@@ -524,6 +576,19 @@ impl<'a> Emitter<'a> {
             .and_then(|policy| policy.get("wrapper"))
             .and_then(Value::as_str)
             .map(text_literal);
+        let bytes_urlsafe = self
+            .profile
+            .get("bytes_policy")
+            .and_then(|policy| policy.get("alphabet"))
+            .and_then(|alphabet| alphabet.get("tag"))
+            .and_then(Value::as_str)
+            == Some("UrlSafe");
+        let tag_key = self
+            .profile
+            .get("tag")
+            .and_then(|model| model.get("key"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         if kind == "TaggedUnion" {
             self.push(format!(
                 "_BRANCHES_{name} = {}",
@@ -559,16 +624,32 @@ impl<'a> Emitter<'a> {
                     ));
                 }
                 let mut arguments = arguments.join(", ");
-                if tag(field(spec, "extras")?)? == "Allow" {
+                let extras_spec = field(spec, "extras")?;
+                if tag(extras_spec)? == "Allow" {
                     let known: Vec<String> = fields
                         .iter()
                         .map(|member| text_literal(&member.wire))
                         .collect();
+                    let extra_id = text(field(payload(extras_spec), "value")?, "type_id")?;
+                    let item_expr = if self.needs_codec(extra_id, &[])? {
+                        let decode = format!(
+                            "_values.decode_optional({}, item)",
+                            self.child_function(extra_id, "_build_")?
+                        );
+                        match &tag_key {
+                            Some(key) => {
+                                format!("item if key == {} else {decode}", text_literal(key))
+                            }
+                            None => decode,
+                        }
+                    } else {
+                        "item".to_owned()
+                    };
                     if !arguments.is_empty() {
                         arguments.push_str(", ");
                     }
                     arguments.push_str(&format!(
-                        "extras=tuple((key, item) for key, item in value.items() if key not in {})",
+                        "extras=tuple((key, {item_expr}) for key, item in value.items() if key not in {})",
                         tuple_literal(&known)
                     ));
                 }
@@ -577,8 +658,8 @@ impl<'a> Emitter<'a> {
                 self.push("    return result");
             }
             "Sealed" => {
-                let (_, _, fields) = self.sealed_entry(identity)?;
-                let arguments = fields
+                let (key, _, fields, allow_extras) = self.sealed_entry(identity)?;
+                let mut arguments: Vec<String> = fields
                     .iter()
                     .map(|member| {
                         format!(
@@ -587,26 +668,42 @@ impl<'a> Emitter<'a> {
                             text_literal(&member.wire)
                         )
                     })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                self.push(format!("    return {name}({arguments})"));
+                    .collect();
+                if allow_extras {
+                    let mut known: Vec<String> = fields
+                        .iter()
+                        .map(|member| text_literal(&member.wire))
+                        .collect();
+                    known.push(text_literal(&key));
+                    arguments.push(format!(
+                        "extras=tuple((key, item) for key, item in value.items() if key not in {})",
+                        tuple_literal(&known)
+                    ));
+                }
+                self.push(format!("    return {name}({})", arguments.join(", ")));
             }
             "TaggedUnion" => {
                 let variants = self.union_variants(identity)?;
-                let mut decoders = Vec::new();
-                for branch in list(spec, "branches")? {
-                    decoders.push(self.branch_function(branch, "_build_")?);
+                if variants.is_empty() {
+                    self.push(format!(
+                        "    raise _ValueFailure({identity_literal}, (), NO_BRANCH_SELECTED, PresentValue(value))"
+                    ));
+                } else {
+                    let mut decoders = Vec::new();
+                    for branch in list(spec, "branches")? {
+                        decoders.push(self.branch_function(branch, "_build_")?);
+                    }
+                    self.push(format!(
+                        "    selected = select_union_branch(_ctx.profile, _BRANCHES_{name}, value)"
+                    ));
+                    self.push(format!(
+                        "    if selected is None: raise _ValueFailure({identity_literal}, (), NO_BRANCH_SELECTED, PresentValue(value))"
+                    ));
+                    self.push(format!("    constructors = ({},)", variants.join(", ")));
+                    self.push(format!("    decoders = ({},)", decoders.join(", ")));
+                    self.push(format!("    index = _BRANCHES_{name}.index(selected)"));
+                    self.push("    return constructors[index](decoders[index](value))");
                 }
-                self.push(format!(
-                    "    selected = select_union_branch(_ctx.profile, _BRANCHES_{name}, value)"
-                ));
-                self.push(format!(
-                    "    if selected is None: raise _ValueFailure({identity_literal}, (), NO_BRANCH_SELECTED, PresentValue(value))"
-                ));
-                self.push(format!("    constructors = ({},)", variants.join(", ")));
-                self.push(format!("    decoders = ({},)", decoders.join(", ")));
-                self.push(format!("    index = _BRANCHES_{name}.index(selected)"));
-                self.push("    return constructors[index](decoders[index](value))");
             }
             "Integer" => {
                 let domain = optional_text_literal(spec.get("domain"));
@@ -618,14 +715,14 @@ impl<'a> Emitter<'a> {
                 ));
                 self.push("    return result");
             }
-            "Array" if integer_bearing => {
+            "Array" if needs_codec => {
                 let item = text(field(spec, "item")?, "type_id")?;
                 self.push(format!(
                     "    return [_values.decode_optional({}, item) for item in value]",
                     self.child_function(item, "_build_")?
                 ));
             }
-            "Alias" if integer_bearing => {
+            "Alias" if needs_codec => {
                 let target = text(spec, "target")?;
                 self.push(format!(
                     "    return {}(value)",
@@ -666,12 +763,32 @@ impl<'a> Emitter<'a> {
                         ));
                     }
                 }
-                self.push("    if hasattr(value, 'extras'): result.update(value.extras)");
+                let extras_spec = field(spec, "extras")?;
+                if tag(extras_spec)? == "Allow" {
+                    let extra_id = text(field(payload(extras_spec), "value")?, "type_id")?;
+                    if self.needs_codec(extra_id, &[])? {
+                        let encode = format!(
+                            "_values.encode_optional({}, item)",
+                            self.child_function(extra_id, "encode_")?
+                        );
+                        match &tag_key {
+                            Some(key) => self.push(format!(
+                                "    for key, item in value.extras: result[key] = item if key == {} else {encode}",
+                                text_literal(key)
+                            )),
+                            None => self.push(format!(
+                                "    for key, item in value.extras: result[key] = {encode}"
+                            )),
+                        }
+                    } else {
+                        self.push("    result.update(value.extras)");
+                    }
+                }
                 self.push(format!("    _ctx.validate({identity_literal}, result)"));
                 self.push("    return result");
             }
             "Sealed" => {
-                let (key, tag_value, fields) = self.sealed_entry(identity)?;
+                let (key, tag_value, fields, allow_extras) = self.sealed_entry(identity)?;
                 self.push("    result = {}");
                 for member in &fields {
                     let wire = text_literal(&member.wire);
@@ -684,6 +801,9 @@ impl<'a> Emitter<'a> {
                         ));
                     }
                 }
+                if allow_extras {
+                    self.push("    result.update(value.extras)");
+                }
                 self.push(format!(
                     "    result = withMember({}, {}, result)",
                     text_literal(&key),
@@ -692,22 +812,29 @@ impl<'a> Emitter<'a> {
                 self.push(format!("    _ctx.validate({identity_literal}, result)"));
                 self.push("    return result");
             }
-            "TaggedUnion" if integer_bearing => {
-                let variants = self.union_variants(identity)?;
-                let mut encoders = Vec::new();
-                for branch in list(spec, "branches")? {
-                    encoders.push(self.branch_function(branch, "encode_")?);
-                }
-                self.push(format!("    constructors = ({},)", variants.join(", ")));
-                self.push(format!("    encoders = ({},)", encoders.join(", ")));
-                self.push("    result = encoders[constructors.index(type(value))](value.value)");
-                self.validate_and_return(&identity_literal);
-            }
             "TaggedUnion" => {
-                self.push("    result = value.value");
-                self.validate_and_return(&identity_literal);
+                let variants = self.union_variants(identity)?;
+                if variants.is_empty() {
+                    self.push(format!(
+                        "    raise _ValueFailure({identity_literal}, (), NO_BRANCH_SELECTED, PresentValue(value))"
+                    ));
+                } else {
+                    let mut encoders = Vec::new();
+                    for branch in list(spec, "branches")? {
+                        encoders.push(self.branch_encoder(branch)?);
+                    }
+                    self.push(format!("    constructors = ({},)", variants.join(", ")));
+                    self.push(format!("    encoders = ({},)", encoders.join(", ")));
+                    self.push(format!(
+                        "    if type(value) not in constructors: raise _ValueFailure({identity_literal}, (), NO_BRANCH_SELECTED, PresentValue(value))"
+                    ));
+                    self.push(
+                        "    result = encoders[constructors.index(type(value))](value.value)",
+                    );
+                    self.validate_and_return(&identity_literal);
+                }
             }
-            "Array" if integer_bearing => {
+            "Array" if needs_codec => {
                 let item = text(field(spec, "item")?, "type_id")?;
                 self.push(format!(
                     "    result = [_values.encode_optional({}, item) for item in value]",
@@ -715,7 +842,7 @@ impl<'a> Emitter<'a> {
                 ));
                 self.validate_and_return(&identity_literal);
             }
-            "Alias" if integer_bearing => {
+            "Alias" if needs_codec => {
                 let target = text(spec, "target")?;
                 self.push(format!(
                     "    result = {}(value)",
@@ -731,7 +858,11 @@ impl<'a> Emitter<'a> {
                 self.validate_and_return(&identity_literal);
             }
             "Bytes" | "RawBody" => {
-                self.push("    text = base64.b64encode(value).decode('ascii')");
+                if bytes_urlsafe {
+                    self.push("    text = base64.urlsafe_b64encode(value).decode('ascii')");
+                } else {
+                    self.push("    text = base64.b64encode(value).decode('ascii')");
+                }
                 match &bytes_wrapper {
                     None => self.push("    result = text"),
                     Some(wrapper) => self.push(format!(
@@ -742,6 +873,9 @@ impl<'a> Emitter<'a> {
             }
             "Integer" => {
                 let encoding = self.integer_encoding(spec)?;
+                self.push(format!(
+                    "    if type(value) is not int: raise _ValueFailure({identity_literal}, (), _values.wrong_value_kind('number'), PresentValue(value))"
+                ));
                 self.push(format!("    result = {encoding}"));
                 self.validate_and_return(&identity_literal);
             }
@@ -773,8 +907,10 @@ impl<'a> Emitter<'a> {
     fn port_class(&mut self, name: &str, ports: &[Value]) -> Result<()> {
         self.push("@dataclass(frozen=True, slots=True, kw_only=True)");
         self.push(format!("class {name}:"));
+        let mut used = HashSet::new();
+        let mut entries = Vec::new();
         for port in ports {
-            let attribute = identifier(text(port, "id")?);
+            let attribute = unique_attribute(&mut used, identifier(text(port, "id")?));
             let contract = field(port, "contract")?;
             let default = if !required(contract)? || nullable(contract)? {
                 " = None"
@@ -782,6 +918,7 @@ impl<'a> Emitter<'a> {
                 ""
             };
             self.push(format!("    {attribute}: object{default}"));
+            entries.push((attribute, contract));
         }
         if ports.is_empty() {
             self.push("    pass");
@@ -791,9 +928,13 @@ impl<'a> Emitter<'a> {
         if ports.is_empty() {
             self.push("        pass");
         }
-        for port in ports {
-            let attribute = identifier(text(port, "id")?);
-            let contract = field(port, "contract")?;
+        for (attribute, contract) in entries {
+            let target = type_id(contract)?;
+            let encoder = self.child_function(target, "encode_")?;
+            if required(contract)? && !nullable(contract)? && self.is_unit(target, &[])? {
+                self.push(format!("        {encoder}(self.{attribute})"));
+                continue;
+            }
             self.push(format!("        if self.{attribute} is None:"));
             if !required(contract)? || nullable(contract)? {
                 self.push("            pass");
@@ -801,10 +942,7 @@ impl<'a> Emitter<'a> {
                 self.push("            raise TypeError(\"required operation port\")");
             }
             self.push("        else:");
-            self.push(format!(
-                "            _ctx.validate({}, self.{attribute})",
-                text_literal(type_id(contract)?)
-            ));
+            self.push(format!("            {encoder}(self.{attribute})"));
         }
         self.push("");
         Ok(())
@@ -868,39 +1006,51 @@ impl<'a> Emitter<'a> {
             outcomes.push(outcome_name);
         }
         let result = format!("{name}Result");
-        self.push(format!("{result}: TypeAlias = {}", outcomes.join(" | ")));
+        if outcomes.is_empty() {
+            self.push(format!("{result}: TypeAlias = Uninhabited"));
+        } else {
+            self.push(format!("{result}: TypeAlias = {}", outcomes.join(" | ")));
+        }
         self.push("");
-        let function = format!("prepare_{name}");
-        let external_values: Vec<String> = external
-            .iter()
-            .map(|(outcome_name, outcome_id)| {
-                format!("({outcome_name}, {})", text_literal(outcome_id))
-            })
-            .collect();
-        let trailing = if external_values.is_empty() { "" } else { "," };
-        self.push(format!("def {function}(arguments, binding):"));
-        self.push(format!(
-            "    if type(arguments) is not {arguments}: raise TypeError('operation arguments have the wrong type')"
-        ));
-        self.push("    if type(binding) is not _execution.NetworkBinding: raise TypeError('operations require NetworkBinding')");
-        self.push("    result = binding.prepare(arguments)");
-        self.push("    if isinstance(result, _execution.ExecutionFailure): return result");
-        self.push("    if isinstance(result, _execution.ReadyCall): return result");
-        self.push("    if not isinstance(result, _execution.CompletedCall): return _execution.InvalidPlan('provider preparation representation')");
-        self.push("    outcome = result.result");
-        self.push(format!(
-            "    matching = next((identity for outcome_type, identity in ({}{trailing}) if type(outcome) is outcome_type), None)",
-            external_values.join(", ")
-        ));
-        self.push("    if matching is None or binding.outcome_id(outcome) != matching: return _execution.InvalidPlan('undeclared external completion')");
-        self.push("    result = outcome");
-        self.push(format!(
-            "    if type(result) not in ({},): raise TypeError('undeclared operation outcome')",
-            outcomes.join(", ")
-        ));
-        self.push("    return _execution.CompletedCall(result)");
-        self.push("");
-        set_entry(&mut self.entry_values, identity.clone(), function);
+        if tag(field(spec, "effect")?)? == "HttpRequestResponse" {
+            let function = format!("prepare_{name}");
+            let external_values: Vec<String> = external
+                .iter()
+                .map(|(outcome_name, outcome_id)| {
+                    format!("({outcome_name}, {})", text_literal(outcome_id))
+                })
+                .collect();
+            let trailing = if external_values.is_empty() { "" } else { "," };
+            self.push(format!("def {function}(arguments, binding):"));
+            self.push(format!(
+                "    if type(arguments) is not {arguments}: raise TypeError('operation arguments have the wrong type')"
+            ));
+            self.push("    if type(binding) is not _execution.NetworkBinding: raise TypeError('operations require NetworkBinding')");
+            self.push("    result = binding.prepare(arguments)");
+            self.push("    if isinstance(result, _execution.ExecutionFailure): return result");
+            self.push("    if isinstance(result, _execution.ReadyCall): return result");
+            self.push("    if not isinstance(result, _execution.CompletedCall): return _execution.InvalidPlan('provider preparation representation')");
+            self.push("    outcome = result.result");
+            self.push(format!(
+                "    matching = next((identity for outcome_type, identity in ({}{trailing}) if type(outcome) is outcome_type), None)",
+                external_values.join(", ")
+            ));
+            self.push("    if matching is None or binding.outcome_id(outcome) != matching: return _execution.InvalidPlan('undeclared external completion')");
+            self.push("    result = outcome");
+            self.push(format!(
+                "    if type(result) not in ({},): raise TypeError('undeclared operation outcome')",
+                outcomes.join(", ")
+            ));
+            self.push("    return _execution.CompletedCall(result)");
+            self.push("");
+            set_entry(&mut self.entry_values, identity.clone(), function);
+        } else {
+            set_entry(
+                &mut self.entry_values,
+                identity.clone(),
+                format!("({arguments}, {result})"),
+            );
+        }
         set_entry(&mut self.entry_shapes, identity, (arguments, result));
         Ok(())
     }

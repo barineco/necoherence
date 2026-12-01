@@ -141,7 +141,10 @@ private def encoder (graph : SemanticGraph) (node : TypeNode) (index : Nat) (cyc
     | .boolean _ => pure "    | .mk value => .bool value\n"
     | .integer spec => integerEncoder graph spec.domain
     | .decimal _ => pure "    | .mk value => .dec value\n"
-    | .string _ => pure "    | .mk value => .str value\n"
+    | .string spec =>
+      match spec.wrapper with
+      | none => pure "    | .mk value => .str value\n"
+      | some name => pure ("    | .mk value => match graph.profile.wrappers.find? (fun wrapper => wrapper.name == " ++ quote name ++ ") with\n      | some wrapper => wrapEncode wrapper value\n      | none => .str value\n")
     | .bytes _ | .rawBody _ => pure "    | .mk value => bytesEncode graph.profile value\n"
     | .sealed _ _ => pure "    | .mk value => value\n"
     | .never => pure "    | value => nomatch value\n"
@@ -160,12 +163,15 @@ private def encoder (graph : SemanticGraph) (node : TypeNode) (index : Nat) (cyc
       let args := String.join ((spec.fields.zipIdx).map fun (_, i) => " f" ++ toString i)
       pure ("    | .mk" ++ args ++ " extras => .obj (" ++ String.intercalate " ++ " (fields ++ ["extras"]) ++ ")\n")
     | .taggedUnion spec => do
-      let branches ← (spec.branches.zipIdx).mapM fun (branch, i) => do
-        let encoded := "encode" ++ toString (← nodeIndex graph branch.target) ++ " value"
-        pure ("    | .branch" ++ toString i ++ " value => " ++ match branch.selector with
-          | .internalTag => "withMember ((graph.profile.tag.map (fun (model : TagModel) => model.key)).getD \"\") (.str " ++ quote branch.wireTag ++ ") (" ++ encoded ++ ")\n"
-          | _ => encoded ++ "\n")
-      pure (String.join branches)
+      if spec.branches.isEmpty then
+        pure "    | value => nomatch value\n"
+      else
+        let branches ← (spec.branches.zipIdx).mapM fun (branch, i) => do
+          let encoded := "encode" ++ toString (← nodeIndex graph branch.target) ++ " value"
+          pure ("    | .branch" ++ toString i ++ " value => " ++ match branch.selector with
+            | .internalTag => "withMember ((graph.profile.tag.map (fun (model : TagModel) => model.key)).getD \"\") (.str " ++ quote branch.wireTag ++ ") (" ++ encoded ++ ")\n"
+            | _ => encoded ++ "\n")
+        pure (String.join branches)
     | .opaque _ => .error (.undefinedType node.ref (meaningObligations graph [node.ref]))
   pure (head ++ body)
 
@@ -180,7 +186,10 @@ private def decoder (graph : SemanticGraph) (node : TypeNode) (index : Nat) (cyc
     | .boolean _ => pure "    | .bool value => pure (.mk value)\n    | _ => invariantFailure \"validated boolean\"\n"
     | .integer spec => pure ("    | value => match integerValueForDomain graph.profile " ++ domainTerm spec.domain ++ " value with\n      | some integer => pure (.mk integer)\n      | none => invariantFailure \"validated integer\"\n")
     | .decimal _ => pure "    | .dec value => pure (.mk value)\n    | _ => invariantFailure \"validated decimal\"\n"
-    | .string _ => pure "    | .str value => pure (.mk value)\n    | _ => invariantFailure \"validated string\"\n"
+    | .string spec =>
+      match spec.wrapper with
+      | none => pure "    | .str value => pure (.mk value)\n    | _ => invariantFailure \"validated string\"\n"
+      | some name => pure ("    | value => match graph.profile.wrappers.find? (fun wrapper => wrapper.name == " ++ quote name ++ ") with\n      | some wrapper => return .mk (← wrapDecode wrapper value)\n      | none => invariantFailure \"validated string wrapper\"\n")
     | .bytes _ | .rawBody _ => pure "    | value => return .mk (← bytesDecode graph.profile value)\n"
     | .sealed _ _ => pure "    | value => pure (.mk value)\n"
     | .never => pure "    | _ => invariantFailure \"uninhabited type\"\n"

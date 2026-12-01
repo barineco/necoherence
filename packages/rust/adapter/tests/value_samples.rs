@@ -536,3 +536,125 @@ fn sample_results_record_the_bound_and_the_slot_presence() {
         ]
     );
 }
+
+#[test]
+fn find_accepted_slot_candidate_stops_lazily_on_large_union_array_graphs() {
+    use necoherence::semantic_composition::{
+        find_accepted_slot_candidate, SlotCandidateControl, SlotCandidateSearch,
+    };
+    use necoherence::semantic_validation::{FormatWorkspace, PreparedValidator};
+
+    let mut nodes: Vec<(&str, TypeShape)> = vec![
+        ("text", TypeShape::String(plain_string())),
+        ("num", TypeShape::Integer(integer_spec())),
+    ];
+    let branch_names: Vec<String> = (0..15).map(|i| format!("branch_{i}")).collect();
+    let mut branches = Vec::new();
+    for name in &branch_names {
+        let fields: Vec<FieldSpec> = (0..6)
+            .map(|f| {
+                let target = if f % 2 == 0 { "text" } else { "num" };
+                FieldSpec {
+                    wire_name: format!("f_{f}"),
+                    slot: SlotContract {
+                        type_ref: named(target),
+                        required: true,
+                        nullable: false,
+                    },
+                    origin: (&named(target)).into(),
+                }
+            })
+            .collect();
+        nodes.push((
+            Box::leak(name.clone().into_boxed_str()),
+            TypeShape::Product(ProductSpec {
+                fields,
+                extras: ExtraMembers::Reject,
+            }),
+        ));
+        branches.push(UnionBranch {
+            wire_tag: name.clone(),
+            selector: BranchSelector::InternalTag,
+            target: named(name),
+            origin: (&named(name)).into(),
+        });
+    }
+    nodes.push(("pref", TypeShape::TaggedUnion(UnionSpec { branches })));
+    nodes.push((
+        "prefs_allow_empty",
+        TypeShape::Array(ArraySpec {
+            item: ElementContract {
+                type_ref: named("pref"),
+                nullable: false,
+            },
+            min_length: None,
+            max_length: Some(BigUint::from(1000u32)),
+        }),
+    ));
+    nodes.push((
+        "prefs_nonempty",
+        TypeShape::Array(ArraySpec {
+            item: ElementContract {
+                type_ref: named("pref"),
+                nullable: false,
+            },
+            min_length: Some(BigUint::from(1u32)),
+            max_length: Some(BigUint::from(1000u32)),
+        }),
+    ));
+    nodes.push((
+        "root_empty",
+        product(
+            &[("preferences", "prefs_allow_empty", true, false)],
+            ExtraMembers::Reject,
+        ),
+    ));
+    nodes.push((
+        "root_nonempty",
+        product(
+            &[("preferences", "prefs_nonempty", true, false)],
+            ExtraMembers::Reject,
+        ),
+    ));
+    let graph = graph_of(nodes);
+    let mut validator = PreparedValidator::new(&graph, FormatWorkspace::empty());
+    let bounds = SearchBounds::default();
+
+    for target in ["root_empty", "root_nonempty"] {
+        let contract = SlotContract {
+            type_ref: named(target),
+            required: true,
+            nullable: false,
+        };
+        let result = find_accepted_slot_candidate(&mut validator, &bounds, &contract, |_, _| {
+            SlotCandidateControl::Accept
+        });
+        assert!(
+            matches!(result, SlotCandidateSearch::AcceptedWithinBound(_)),
+            "expected fast AcceptedWithinBound for {target}, got {result:?}"
+        );
+    }
+
+    let incompatible = necoherence::semantic_composition::check_assignable_with_empty(
+        &mut validator,
+        &[],
+        &SlotContract {
+            type_ref: named("root_nonempty"),
+            required: true,
+            nullable: false,
+        },
+        &SlotContract {
+            type_ref: named("branch_0"),
+            required: true,
+            nullable: false,
+        },
+        &bounds,
+    );
+    assert!(
+        matches!(
+            incompatible,
+            necoherence::semantic_composition::CompatibilityDecision::Incompatible(_)
+        ),
+        "expected fast lazy counterexample, got {incompatible:?}"
+    );
+}

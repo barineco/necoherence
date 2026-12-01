@@ -226,7 +226,7 @@ fn verify_pair_entry(
             ) =>
         {
             coverage(vec![])?;
-            if string_rule_check(source_spec, destination_spec) {
+            if string_rule_check(graph, source_spec, destination_spec) {
                 Ok(())
             } else {
                 Err(InclusionFailure::Unresolved(obligation(
@@ -623,13 +623,32 @@ fn length_bounds_included(source: &[LengthBound], destination: &[LengthBound]) -
         })
     })
 }
-pub(crate) fn string_rule_check(source: &StringSpec, destination: &StringSpec) -> bool {
-    let mut source_without_lengths = source.clone();
-    source_without_lengths.lengths.clear();
-    let mut destination_without_lengths = destination.clone();
-    destination_without_lengths.lengths.clear();
-    source_without_lengths == destination_without_lengths
-        && length_bounds_included(&source.lengths, &destination.lengths)
+fn string_finite(spec: &StringSpec) -> Option<Vec<String>> {
+    spec.const_value
+        .as_ref()
+        .map(|value| vec![value.clone()])
+        .or_else(|| spec.enum_values.clone())
+}
+pub(crate) fn string_rule_check(
+    graph: &SemanticGraph,
+    source: &StringSpec,
+    destination: &StringSpec,
+) -> bool {
+    if source.wrapper != destination.wrapper {
+        return false;
+    }
+    match string_finite(source) {
+        Some(values) => values.iter().all(|value| {
+            validation::string_condition(&graph.profile, source, value).is_some()
+                || validation::string_condition(&graph.profile, destination, value).is_none()
+        }),
+        None => {
+            destination.const_value.is_none()
+                && destination.enum_values.is_none()
+                && length_bounds_included(&source.lengths, &destination.lengths)
+                && format_use_included(&graph.profile, &source.format, &destination.format)
+        }
+    }
 }
 pub(crate) fn product_field_pairs(
     graph: &SemanticGraph,

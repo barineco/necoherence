@@ -1335,9 +1335,18 @@ private theorem lengthBoundsIncluded_sound (profile : VersionedSemanticProfile)
     simpa [lengthBoundsFailure, ← unitSame, measured, targetAccepts] using
       ih tailIncluded
 
-private def stringRuleCheck (_graph : SemanticGraph) (source destination : StringSpec) : Bool :=
-  decide ({ source with lengths := [] } = { destination with lengths := [] }) &&
-    lengthBoundsIncluded source.lengths destination.lengths
+private def stringRuleCheck (graph : SemanticGraph) (source destination : StringSpec) : Bool :=
+  decide (source.wrapper = destination.wrapper) &&
+    match stringFinite source with
+    | some values =>
+      values.all fun value =>
+        if stringCondition graph.profile source value == none then
+          stringCondition graph.profile destination value == none
+        else true
+    | none =>
+      destination.constValue.isNone && destination.enumValues.isNone &&
+        lengthBoundsIncluded source.lengths destination.lengths &&
+        formatUseIncluded graph.profile source.format destination.format
 
 private theorem string_finite_member (profile : VersionedSemanticProfile)
     (spec : StringSpec) (values : List String) (finite : stringFinite spec = some values)
@@ -1359,41 +1368,125 @@ private theorem string_finite_member (profile : VersionedSemanticProfile)
       subst valuesSame
       exact parts.2.2.1 _ henum
 
+private theorem stringFormat_included_sound (profile : VersionedSemanticProfile)
+    (source destination : Option FormatUse) (value : String)
+    (included : formatUseIncluded profile source destination = true)
+    (namedAccepted : ∀ name, source = some (.named name) → ∀ binding,
+      profile.formatBindings.find? (fun binding => binding.name == name) = some binding →
+      formatAccepts profile.graphemeRules binding.rule value = true)
+    (inlineAccepted : ∀ rule, source = some (.inline rule) →
+      formatAccepts profile.graphemeRules rule value = true) :
+    (∀ name, destination = some (.named name) → ∀ binding,
+      profile.formatBindings.find? (fun binding => binding.name == name) = some binding →
+      formatAccepts profile.graphemeRules binding.rule value = true) ∧
+    (∀ rule, destination = some (.inline rule) →
+      formatAccepts profile.graphemeRules rule value = true) := by
+  cases destination with
+  | none =>
+    exact ⟨(fun _ h => by cases h), (fun _ h => by cases h)⟩
+  | some destUse =>
+    cases source with
+    | none => simp [formatUseIncluded] at included
+    | some srcUse =>
+      cases hsrc : formatUseRule profile srcUse with
+      | none => simp [formatUseIncluded, hsrc] at included
+      | some srcRule =>
+        cases hdst : formatUseRule profile destUse with
+        | none => simp [formatUseIncluded, hsrc, hdst] at included
+        | some dstRule =>
+          have hrule : formatRuleIncluded srcRule dstRule = true := by
+            simpa [formatUseIncluded, hsrc, hdst] using included
+          have hsrcAccepted : formatAccepts profile.graphemeRules srcRule value = true := by
+            cases srcUse with
+            | inline r =>
+              simp [formatUseRule] at hsrc
+              subst hsrc
+              exact inlineAccepted r rfl
+            | named n =>
+              cases hfind : profile.formatBindings.find? (fun binding => binding.name == n) with
+              | none => simp [formatUseRule, hfind] at hsrc
+              | some b =>
+                simp [formatUseRule, hfind] at hsrc
+                subst hsrc
+                exact namedAccepted n rfl b hfind
+          have hdstAccepted :=
+            formatRuleIncluded_sound profile.graphemeRules srcRule dstRule value hrule hsrcAccepted
+          cases destUse with
+          | inline r =>
+            simp [formatUseRule] at hdst
+            subst hdst
+            refine ⟨(fun _ h => by cases h), fun r' h => ?_⟩
+            cases h
+            exact hdstAccepted
+          | named n =>
+            cases hfind : profile.formatBindings.find? (fun binding => binding.name == n) with
+            | none => simp [formatUseRule, hfind] at hdst
+            | some b =>
+              simp [formatUseRule, hfind] at hdst
+              subst hdst
+              refine ⟨fun n' h b' hfind' => ?_, (fun _ h => by cases h)⟩
+              cases h
+              have hb : b' = b := by
+                have := hfind.symm.trans hfind'
+                exact Option.some.inj this.symm
+              subst hb
+              exact hdstAccepted
+
 private theorem stringRuleCheck_sound (graph : SemanticGraph)
     (source destination : StringSpec) (checked : stringRuleCheck graph source destination = true)
     (value : String) (accepted : stringCondition graph.profile source value = none) :
     stringCondition graph.profile destination value = none := by
-  have checks : { source with lengths := [] } = { destination with lengths := [] } ∧
-      lengthBoundsIncluded source.lengths destination.lengths = true := by
+  have checks :
+      source.wrapper = destination.wrapper ∧
+      (match stringFinite source with
+      | some values =>
+        values.all fun value =>
+          if stringCondition graph.profile source value == none then
+            stringCondition graph.profile destination value == none
+          else true
+      | none =>
+        destination.constValue.isNone && destination.enumValues.isNone &&
+          lengthBoundsIncluded source.lengths destination.lengths &&
+          formatUseIncluded graph.profile source.format destination.format) = true := by
     simpa [stringRuleCheck, Bool.and_eq_true] using checked
-  have shape : destination = { source with lengths := destination.lengths } := by
-    cases source
-    cases destination
-    simp only [StringSpec.mk.injEq] at checks ⊢
-    simp_all
-  have parts := (stringCondition_none_iff graph.profile source value).mp accepted
-  rw [shape, stringCondition_none_iff]
-  exact ⟨parts.1, parts.2.1, parts.2.2.1,
-    lengthBoundsIncluded_sound graph.profile source.lengths destination.lengths value
-      checks.2 parts.2.2.2.1,
-    parts.2.2.2.2.1, parts.2.2.2.2.2⟩
+  cases finite : stringFinite source with
+  | some values =>
+    have all : values.all (fun value =>
+        if (stringCondition graph.profile source value == none) = true then
+          stringCondition graph.profile destination value == none
+        else true) = true := by
+      simpa [finite] using checks.2
+    have here := List.all_eq_true.mp all value
+      (string_finite_member graph.profile source values finite value accepted)
+    simpa [accepted] using here
+  | none =>
+    have ruleChecks :
+        ((destination.constValue.isNone = true ∧ destination.enumValues.isNone = true) ∧
+          lengthBoundsIncluded source.lengths destination.lengths = true) ∧
+        formatUseIncluded graph.profile source.format destination.format = true := by
+      simpa [finite, Bool.and_eq_true] using checks.2
+    have parts := (stringCondition_none_iff graph.profile source value).mp accepted
+    have fmt := stringFormat_included_sound graph.profile source.format destination.format value
+      ruleChecks.2 parts.2.2.2.2.1 parts.2.2.2.2.2
+    rw [stringCondition_none_iff]
+    refine ⟨parts.1, ?_, ?_,
+      lengthBoundsIncluded_sound graph.profile source.lengths destination.lengths value
+        ruleChecks.1.2 parts.2.2.2.1,
+      fmt.1, fmt.2⟩
+    · intro c hc
+      simp [hc] at ruleChecks
+    · intro vs hvs
+      simp [hvs] at ruleChecks
 
 private theorem stringValueRuleCheck_sound (graph : SemanticGraph)
     (source destination : StringSpec) (checked : stringRuleCheck graph source destination = true)
     (value : JsonValue) (accepted : stringValueCondition graph.profile source value = none) :
     stringValueCondition graph.profile destination value = none := by
-  have checkParts :
-      { source with lengths := [] } = { destination with lengths := [] } ∧
-        lengthBoundsIncluded source.lengths destination.lengths = true := by
-    simpa [stringRuleCheck, Bool.and_eq_true] using checked
-  have checks : { source with lengths := [] } = { destination with lengths := [] } :=
-    checkParts.1
-  have shape : destination = { source with lengths := destination.lengths } := by
-    cases source
-    cases destination
-    simp only [StringSpec.mk.injEq] at checks ⊢
-    simp_all
-  have destinationWrapper : destination.wrapper = source.wrapper := by rw [shape]
+  have destinationWrapper : destination.wrapper = source.wrapper := by
+    have h : source.wrapper = destination.wrapper := by
+      have := (Bool.and_eq_true _ _).mp checked
+      exact of_decide_eq_true this.1
+    exact h.symm
   unfold stringValueCondition at accepted ⊢
   cases sourceWrapper : source.wrapper with
   | none =>
