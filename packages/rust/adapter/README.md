@@ -138,8 +138,10 @@ SlotValue::Present(JsonValue::Null) // ポートがラップする値として�
 
 - `basis` の計算: `necoherence::signature_admission::signature_basis`
 - 受け入れ検証: `necoherence::signature_admission::admit_signature_generation`
+- 圧縮ファイルからの受け入れ検証: `necoherence::compressed_graph::admit_compressed_signature_generation` ( 失敗型 `CompressedGraphFailure` )
+- 生成対象範囲の照合: `necoherence::signature_admission::admit_materialization_requirement`
 
-生成識別値 `basis` と受け入れ検証の規則は [docs/generation.md](../../../docs/generation.md) を参照してください。
+生成コードは、利用者が任意の経路で読み込んだ `.graph.json.gz` のバイト列を初期化関数へ一度だけ渡して検証します。生成手順、利用上の利点、および生成識別値 `basis` と受け入れ検証の規則は [docs/generation.md](../../../docs/generation.md) を参照してください。
 
 ## 合成の実行
 

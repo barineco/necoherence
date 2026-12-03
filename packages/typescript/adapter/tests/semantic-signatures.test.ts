@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: MIT
 
 import { expect, it } from "vitest";
+import { deflateRawSync, gzipSync } from "node:zlib";
 import * as S from "../src/semantic_signatures.js";
 import * as V from "../src/semantic_values.js";
+import { crc32Ieee } from "../src/gunzip.js";
 import { generation, library, sourceIdentity } from "./semantic-fixture.js";
 
-it("admits @4 and preserves exact codec roundtrips", () => {
+it("admits @5 and preserves exact codec roundtrips", () => {
   const input = generation(), admitted = S.admitSignatureGeneration(S.expectedSignatureBasis(input), JSON.stringify(input));
   expect(admitted.tag).toBe("Admitted");
   if (admitted.tag !== "Admitted") return;
@@ -206,4 +208,82 @@ it("decodes a generation basis with typed wire failures", () => {
   try { S.decodeGenerationBasisWire({ ...input.basis, extra: 1 }); } catch (error) {
     expect((error as V.WireError).failure).toEqual({ tag: "UnknownField", path: "$.extra", value: "extra" });
   }
+});
+
+
+it("gunzipSingleMember handles RFC 1951/1952 vectors and all 5 compressed graph failure branches", () => {
+  const payload = new TextEncoder().encode("AB".repeat(200) + "0123456789!@#$%^&*()");
+  const dynamicGz = new Uint8Array(gzipSync(payload, { level: 9 }));
+  const fixedGz = new Uint8Array(gzipSync(payload, { level: 1, strategy: 4 }));
+  for (const sample of [dynamicGz, fixedGz]) {
+    const ok = S.gunzipSingleMember(sample);
+    expect(ok.tag).toBe("Ok");
+    if (ok.tag === "Ok") expect(ok.bytes).toEqual(payload);
+  }
+  const exact = S.gunzipSingleMember(dynamicGz, payload.length);
+  expect(exact.tag).toBe("Ok");
+  const over = S.gunzipSingleMember(dynamicGz, payload.length - 1);
+  expect(over).toEqual({
+    tag: "Failed",
+    failure: { tag: "SizeLimitExceeded", limit: payload.length - 1, observed: payload.length },
+  });
+
+  const headerParts = [0x1f, 0x8b, 8, 0x02 | 0x04 | 0x08 | 0x10, 0, 0, 0, 0, 0, 255, 2, 0, 0x45, 0x58, ...new TextEncoder().encode("a.json\0note\0")];
+  const hcrc = crc32Ieee(new Uint8Array(headerParts)) & 0xffff;
+  headerParts.push(hcrc & 0xff, (hcrc >>> 8) & 0xff);
+  const storedDeflate = new Uint8Array(deflateRawSync(payload, { level: 0 }));
+  const crc = crc32Ieee(payload);
+  const trailer = new Uint8Array([
+    crc & 0xff, (crc >>> 8) & 0xff, (crc >>> 16) & 0xff, (crc >>> 24) & 0xff,
+    payload.length & 0xff, (payload.length >>> 8) & 0xff, (payload.length >>> 16) & 0xff, (payload.length >>> 24) & 0xff,
+  ]);
+  const withHeaders = new Uint8Array(headerParts.length + storedDeflate.length + trailer.length);
+  withHeaders.set(headerParts, 0);
+  withHeaders.set(storedDeflate, headerParts.length);
+  withHeaders.set(trailer, headerParts.length + storedDeflate.length);
+  const hdrOk = S.gunzipSingleMember(withHeaders);
+  expect(hdrOk.tag).toBe("Ok");
+  if (hdrOk.tag === "Ok") expect(hdrOk.bytes).toEqual(payload);
+
+  const badHcrc = new Uint8Array(withHeaders);
+  badHcrc[headerParts.length - 1] = badHcrc[headerParts.length - 1]! ^ 0xff;
+  expect(S.gunzipSingleMember(badHcrc).tag).toBe("Failed");
+
+  const badCm = new Uint8Array(dynamicGz);
+  badCm[2] = 7;
+  expect(S.gunzipSingleMember(badCm).tag).toBe("Failed");
+
+  const badFlg = new Uint8Array(dynamicGz);
+  badFlg[3] = 0x20;
+  expect(S.gunzipSingleMember(badFlg).tag).toBe("Failed");
+
+  const badBtype = new Uint8Array([0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255, 0x07, 0, 0, 0, 0, 0, 0, 0, 0]);
+  expect(S.gunzipSingleMember(badBtype).tag).toBe("Failed");
+
+  const trailing = new Uint8Array(dynamicGz.length + 1);
+  trailing.set(dynamicGz);
+  expect(S.gunzipSingleMember(trailing).tag).toBe("Failed");
+
+  const multi = new Uint8Array(dynamicGz.length * 2);
+  multi.set(dynamicGz, 0);
+  multi.set(dynamicGz, dynamicGz.length);
+  expect(S.gunzipSingleMember(multi).tag).toBe("Failed");
+
+  const input = generation();
+  const expected = S.expectedSignatureBasis(input);
+  const validGz = new Uint8Array(gzipSync(new TextEncoder().encode(JSON.stringify(input))));
+  const validSha = S.compressedGraphSha256(validGz);
+  expect(S.admitCompressedSignatureGeneration(expected, validSha, validGz).tag).toBe("Admitted");
+  expect(S.admitCompressedSignatureGeneration(expected, "0".repeat(64), validGz)).toEqual({
+    tag: "Failed",
+    failure: { tag: "AssetDigestMismatch", expected: "0".repeat(64), actual: validSha },
+  });
+  const badUtf8Gz = new Uint8Array(gzipSync(new Uint8Array([0xff, 0xfe, 0xfd])));
+  const utf8Res = S.admitCompressedSignatureGeneration(expected, S.compressedGraphSha256(badUtf8Gz), badUtf8Gz);
+  expect(utf8Res.tag).toBe("Failed");
+  if (utf8Res.tag === "Failed") expect(utf8Res.failure.tag).toBe("InvalidUtf8");
+  const badJsonGz = new Uint8Array(gzipSync(new TextEncoder().encode("{bad-json")));
+  const admRes = S.admitCompressedSignatureGeneration(expected, S.compressedGraphSha256(badJsonGz), badJsonGz);
+  expect(admRes.tag).toBe("Failed");
+  if (admRes.tag === "Failed") expect(admRes.failure.tag).toBe("Admission");
 });

@@ -7,17 +7,17 @@ build-backend = "hatchling.build"
 
 [project]
 name = "necoherence"
-version = "0.3.0"
+version = "0.4.0"
 description = "Revision-aware state transition utilities for Python"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
-requires-python = ">=3.14"
+requires-python = ">=3.12"
 dependencies = [
-    "neco-quotient-certificate==0.2.0",
-    "neco-quotient-application==0.1.0",
-    "neco-quotient-retention==0.1.0",
-    "neco-quotient-encoding==0.1.0",
+    "neco-quotient-certificate==0.2.1",
+    "neco-quotient-application==0.1.1",
+    "neco-quotient-retention==0.1.1",
+    "neco-quotient-encoding==0.1.1",
 ]
 
 [project.urls]

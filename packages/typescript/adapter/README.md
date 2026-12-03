@@ -74,8 +74,10 @@ function decide(
 
 - `basis` の計算: `semanticSignatures.signatureBasis`
 - 受け入れ検証: `semanticSignatures.admitSignatureGeneration`
+- 圧縮ファイルからの受け入れ検証: `semanticSignatures.admitCompressedSignatureGeneration` ( 失敗型 `CompressedGraphFailure` )
+- 生成対象範囲の照合: `semanticSignatures.admitMaterializationRequirement`
 
-生成識別値 `basis` と受け入れ検証の規則は [docs/generation.md](../../../docs/generation.md) を参照してください。
+生成コードは、利用者が任意の経路で読み込んだ `.graph.json.gz` のバイト列を初期化関数へ一度だけ渡して検証します。生成手順、利用上の利点、および生成識別値 `basis` と受け入れ検証の規則は [docs/generation.md](../../../docs/generation.md) を参照してください。
 
 ## 合成の実行
 

@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 barineco
 // SPDX-License-Identifier: MIT
 
-//! Temporal ownership harness for Rust.
-//! Public surface: twelve shared feature families, module by module.
+//! Revision-aware state transition utilities for Rust.
+//! Public surface: core state, effect, route, and semantic validation modules.
 
 #![allow(clippy::result_large_err, clippy::large_enum_variant)]
 extern crate self as necoherence;
@@ -13,6 +13,7 @@ pub mod dynamic_admission;
 pub mod file_effect;
 pub mod iteration;
 pub mod network_effect;
+pub mod provider_route;
 pub mod reconcile;
 pub mod record;
 pub mod request_progression;
@@ -20,6 +21,7 @@ pub mod resource_witness;
 pub mod step_transition;
 pub mod store;
 
+pub mod compressed_graph;
 mod default_materialization;
 pub mod exact_json;
 pub mod exact_json_view;

@@ -10,7 +10,7 @@ import json
 from dataclasses import dataclass
 from collections.abc import Mapping
 from decimal import Decimal
-from typing import Any, TypeAlias
+from typing import Any, Generic, Literal, TypeAlias, TypeVar
 
 import neco_quotient_certificate as nqc
 
@@ -91,6 +91,13 @@ class Generation(AdmissionFailure):
     kind = "Generation"
 
 
+class GenerationBasisMismatch(ValueError):
+    def __init__(self, held: dict[str, Any], required: dict[str, Any]) -> None:
+        self.held = copy.deepcopy(held)
+        self.required = copy.deepcopy(required)
+        super().__init__("generation basis mismatch")
+
+
 _checked_value_token = object()
 
 
@@ -159,7 +166,7 @@ def _kept_rows(rows,keys,kept,extra):
 
 
 class GoalObservations:
-    """合成の goal が実行結果として観測させる量の族の宣言。成功時の出力、失敗の埋め込み、最終的な資源の要求、中断とネットワーク指示の列、残余 ( residual ) の集合、型付き実行失敗の種類、結果の来歴を定める。"""
+    """Declared family of observable outputs, failures, resources, effects, residuals, execution failures, and provenance for a composition goal."""
     def __init__(self, value):
         GOAL_OBSERVATIONS(value,"$")
         self._value = copy.deepcopy(value)
@@ -181,7 +188,7 @@ class GoalObservations:
 
     @classmethod
     def of_plan(cls, composition):
-        """合成の導出の Return 節点が出力する値と失敗の埋め込みから作る観測関数族。Return 節点の集まりが goal の宣言と一致する時に、goal から作る観測関数族と等しい。"""
+        """Build the observation family produced by Return nodes in a composition derivation plan."""
         goal=_member(_member(composition,"problem"),"goal")
         goal=goal if isinstance(goal,dict) else {}
         returns=_plan_returns(_member(_member(_member(composition,"derivation"),"plan"),"root"))
@@ -977,3 +984,237 @@ def decode_profile_artifact(expected,expected_sources,trusted_bytes,artifact_byt
 
 def value_semantic_profile(profile,reference):
     value=copy.deepcopy(profile); value["reference"]=copy.deepcopy(reference); return checkProfile(value).value
+
+
+MATERIALIZATION_SCOPE_SCHEMA = "ncoh-materialization-scope@1"
+_MATERIALIZATION_RULE = "ncoh-materialization-scope@1"
+_MATERIALIZATION_OPERATION = "admit_materialization_requirement"
+DefinitionKind: TypeAlias = Literal["Value", "Message", "Operation", "Symbol"]
+_MaterializedValueT = TypeVar("_MaterializedValueT")
+
+
+@dataclass(frozen=True)
+class MaterializedDefinition:
+    definition_id: str
+    wire_identity: str
+    kind: DefinitionKind
+
+
+@dataclass(frozen=True)
+class Materialized(Generic[_MaterializedValueT]):
+    value: _MaterializedValueT
+
+
+@dataclass(frozen=True)
+class NotMaterialized:
+    target_ref: str
+    materialized_scope_digest: str
+
+
+@dataclass(frozen=True)
+class UnknownTarget:
+    target_ref: str
+
+
+MaterializationLookup: TypeAlias = Materialized[_MaterializedValueT] | NotMaterialized | UnknownTarget
+
+
+def _validate_manifest_strings(items: Any, field_name: str) -> tuple[str, ...]:
+    if isinstance(items, (str, bytes, bytearray)):
+        raise TypeError(f"{field_name}: sequence of str required")
+    if not isinstance(items, (tuple, list)):
+        raise TypeError(f"{field_name}: tuple or list of str required")
+    out: list[str] = []
+    for item in items:
+        if type(item) is not str:
+            raise TypeError(f"{field_name}: str element required")
+        out.append(item)
+    return tuple(out)
+
+
+@dataclass(frozen=True)
+class MaterializationManifest:
+    definitions: tuple[str, ...]
+    entrypoints: tuple[str, ...]
+    public_types: tuple[str, ...]
+    types: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "definitions", _validate_manifest_strings(self.definitions, "definitions"))
+        object.__setattr__(self, "entrypoints", _validate_manifest_strings(self.entrypoints, "entrypoints"))
+        object.__setattr__(self, "public_types", _validate_manifest_strings(self.public_types, "public_types"))
+        object.__setattr__(self, "types", _validate_manifest_strings(self.types, "types"))
+
+    @classmethod
+    def canonical(
+        cls,
+        definitions: Any,
+        entrypoints: Any,
+        public_types: Any,
+        types: Any,
+    ) -> MaterializationManifest:
+        return cls(
+            definitions=tuple(sorted(set(_validate_manifest_strings(definitions, "definitions")))),
+            entrypoints=tuple(sorted(set(_validate_manifest_strings(entrypoints, "entrypoints")))),
+            public_types=tuple(sorted(set(_validate_manifest_strings(public_types, "public_types")))),
+            types=tuple(sorted(set(_validate_manifest_strings(types, "types")))),
+        )
+
+
+def materialized_scope_digest(manifest: MaterializationManifest) -> str:
+    canonical = MaterializationManifest.canonical(
+        manifest.definitions,
+        manifest.entrypoints,
+        manifest.public_types,
+        manifest.types,
+    )
+    return _sha(
+        {
+            "definitions": list(canonical.definitions),
+            "entrypoints": list(canonical.entrypoints),
+            "public_types": list(canonical.public_types),
+            "schema": MATERIALIZATION_SCOPE_SCHEMA,
+            "types": list(canonical.types),
+        }
+    )
+
+
+def canonical_basis_digest(basis: dict[str, Any]) -> str:
+    SIGNATURE_BASIS(basis, "$.basis")
+    return _sha(basis)
+
+
+class MaterializationRequirement:
+    def __init__(self, basis: dict[str, Any], materialized_scope_digest: str):
+        SIGNATURE_BASIS(basis, "$.basis")
+        if type(materialized_scope_digest) is not str:
+            raise TypeError("materialized_scope_digest must be str")
+        self._basis = copy.deepcopy(basis)
+        self._materialized_scope_digest = materialized_scope_digest
+
+    @property
+    def basis(self) -> dict[str, Any]:
+        return copy.deepcopy(self._basis)
+
+    @property
+    def materialized_scope_digest(self) -> str:
+        return self._materialized_scope_digest
+
+    def __eq__(self, other: object) -> bool:
+        return (
+            isinstance(other, MaterializationRequirement)
+            and self._basis == other._basis
+            and self._materialized_scope_digest == other._materialized_scope_digest
+        )
+
+    def __repr__(self) -> str:
+        return f"MaterializationRequirement(basis={self._basis!r}, materialized_scope_digest={self._materialized_scope_digest!r})"
+
+
+class MaterializationRequirementMismatch(ValueError):
+    def __init__(
+        self,
+        held: MaterializationRequirement,
+        required: MaterializationRequirement,
+        mismatch: nqc.Mismatch[str],
+    ):
+        self.held = held
+        self.required = required
+        self.mismatch = mismatch
+        super().__init__(str(mismatch))
+
+
+@dataclass(frozen=True)
+class _MaterializationEvidence:
+    admitted_basis: dict[str, Any]
+    manifest: MaterializationManifest
+
+
+def _materialization_digests(basis: dict[str, Any], scope_digest: str) -> dict[str, nqc.ProjectionDigest]:
+    return {
+        "basis": nqc.ProjectionDigest(_sha(basis), _SCOPE),
+        "graph": nqc.ProjectionDigest(basis["graph_sha256"], _SCOPE),
+        "materialized_scope": nqc.ProjectionDigest(scope_digest, _SCOPE),
+    }
+
+
+class _MaterializationScopeRule:
+    def __call__(self, source: Any, coordinate: Any, observations: Any, evidence: _MaterializationEvidence) -> dict[str, nqc.ProjectionDigest]:
+        return _materialization_digests(
+            evidence.admitted_basis,
+            materialized_scope_digest(evidence.manifest),
+        )
+
+
+def _materialization_table() -> nqc.RuleTable[Any, Any, Any, Any, Any]:
+    table = nqc.RuleTable.of([(_MATERIALIZATION_RULE, _MaterializationScopeRule())])
+    if not isinstance(table, nqc.RuleTable):
+        raise RuntimeError("duplicate materialization rule")
+    return table
+
+
+class CheckedMaterializationScope:
+    def __init__(self, token: object, requirement: MaterializationRequirement, admission: Any):
+        if token is not _checked_value_token:
+            raise RuntimeError("CheckedValueAdmissionRequired")
+        self._requirement = requirement
+        self._admission = admission
+
+    @property
+    def requirement(self) -> MaterializationRequirement:
+        return self._requirement
+
+    @property
+    def admission(self) -> Any:
+        return self._admission
+
+    @property
+    def manifest(self) -> MaterializationManifest:
+        return self._admission.certificate.evidence.manifest
+
+
+def admit_materialization_requirement(
+    checked_generation: CheckedSignatureGeneration,
+    held: MaterializationRequirement,
+    manifest: MaterializationManifest,
+    expected: MaterializationRequirement,
+) -> CheckedMaterializationScope:
+    if not isinstance(checked_generation, CheckedSignatureGeneration):
+        raise TypeError("checked_generation required")
+    if not isinstance(held, MaterializationRequirement):
+        raise TypeError("held MaterializationRequirement required")
+    if not isinstance(manifest, MaterializationManifest):
+        raise TypeError("manifest required")
+    if not isinstance(expected, MaterializationRequirement):
+        raise TypeError("expected MaterializationRequirement required")
+    admitted_basis = checked_generation.input["basis"]
+    canonical_manifest = MaterializationManifest.canonical(
+        manifest.definitions,
+        manifest.entrypoints,
+        manifest.public_types,
+        manifest.types,
+    )
+    held_basis = held.basis
+    expected_basis = expected.basis
+    certificate: nqc.Certificate[
+        str, str, MaterializationRequirement, None, str, _MaterializationEvidence
+    ] = nqc.Certificate(
+        rule_revision=_MATERIALIZATION_RULE,
+        source=nqc.SourceRef(held_basis["library_identity"], held_basis["library_revision"]),
+        coordinate=held,
+        digests=_materialization_digests(held_basis, held.materialized_scope_digest),
+        residuals=nqc.ResidualSet(()),
+        observations=None,
+        evidence=_MaterializationEvidence(admitted_basis, canonical_manifest),
+    )
+    expectation: nqc.Expected[str, str, MaterializationRequirement, None, str] = nqc.Expected(
+        rule_revision=_MATERIALIZATION_RULE,
+        source=nqc.SourceRef(expected_basis["library_identity"], expected_basis["library_revision"]),
+        coordinate=expected,
+        observations=None,
+        residuals=nqc.ResidualSet(()),
+    )
+    admission = nqc.admit(_materialization_table(), certificate, expectation, _MATERIALIZATION_OPERATION)
+    if not isinstance(admission, nqc.Checked):
+        raise MaterializationRequirementMismatch(held, expected, admission)
+    return CheckedMaterializationScope(_checked_value_token, expected, admission)

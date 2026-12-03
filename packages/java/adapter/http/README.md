@@ -7,9 +7,9 @@
 必要な環境:
 
 - Java 21
-- クラスパス上のコアパッケージ `necoherence-0.3.0.jar`
+- クラスパス上のコアパッケージ `necoherence-0.4.0.jar` および依存する `neco-quotient` 各 JAR
 
-公開先の Maven 座標は `io.github.barineco:necoherence-http-adapter:0.3.0` であり、同バージョンのコアパッケージに依存します。
+公開先の Maven 座標は `io.github.barineco:necoherence-http-adapter:0.4.0` であり、同バージョンのコアパッケージに依存します。
 
 ## 使い方
 
@@ -243,16 +243,17 @@ adapter.cancel(command);  // PollResult.Closed
 
 ## テスト
 
-テストを実行する際は、先にリポジトリのルートで `packages/java/build-maven.sh build` を実行し、コアパッケージとアダプターの JAR をビルドします。続けて `packages/java/adapter/http/` ディレクトリで次のコマンドを実行します。
+テストを実行する際は、先にコアパッケージ側 ( [../README.md](../README.md#ビルドとテスト) ) の手順で JAR のビルドと `../lib/` への `neco-quotient` 各 JAR の配置を済ませます。続けて `packages/java/adapter/http/` ディレクトリで次のコマンドを実行します。
 
 ```sh
 mkdir -p build/test-classes
-core=../build/maven/io/github/barineco/necoherence/0.3.0/necoherence-0.3.0.jar
-adapter=../build/maven/io/github/barineco/necoherence-http-adapter/0.3.0/necoherence-http-adapter-0.3.0.jar
+core=../build/maven/io/github/barineco/necoherence/0.4.0/necoherence-0.4.0.jar
+adapter=../build/maven/io/github/barineco/necoherence-http-adapter/0.4.0/necoherence-http-adapter-0.4.0.jar
+deps="$core:$adapter:../lib/*"
 find src/test/java -name '*.java' -print0 \
-  | xargs -0 javac --release 21 -cp "$core:$adapter" -d build/test-classes
+  | xargs -0 javac --release 21 -cp "$deps" -d build/test-classes
 for test in NetworkEffectHttpSmoke NetworkEffectProgressionSmoke; do
-  java -cp "$core:$adapter:build/test-classes" "necoherence.network.$test"
+  java -cp "$deps:build/test-classes" "necoherence.network.$test"
 done
 ```
 

@@ -19,7 +19,7 @@ Rust の crate は、`Cargo.toml` の `[dependencies]` に追加します。Rust
 
 ```toml
 [dependencies]
-necoherence-solver = "0.3.0"
+necoherence-solver = "0.4.0"
 ```
 
 ## 入力
@@ -82,6 +82,21 @@ necoherence-solver = "0.3.0"
 
 利用方法の具体例は、[solver/composition/rust/examples/reachability_witness.rs](composition/rust/examples/reachability_witness.rs) を参照してください。出力は `reachable by ["run"]` と `unreachable; closure of 2 markings` です。
 
+## プロバイダ候補の検査
+
+プロバイダ登録と要求から多段の候補経路を列挙する機能は、Rust と Lean の専用モジュールにあります。
+
+- Rust の実装: `necoherence_solver::provider_route_solver`
+- Lean の実装: `NecoherenceSolver.ProviderRouteSolver`
+
+候補経路の探索は、遷移入力の構築、部分入力の生成、候補の検査の操作を順に組み合わせる構成です。
+
+- `build_candidate_solver_input`: 登録の事前検査と幅優先の展開により、探索に用いる基本の遷移入力を構築する
+- `restrict_solver_input`: 指定した遷移集合を除外した部分入力を構成し、別経路の探索に用いる
+- `inspect_candidates`: 到達可能性の探索をワークリストで反復し、基本パッケージにおける独立した検証を通過した候補経路の一覧と残余を返す
+
+列挙された候補経路を基本パッケージの `select_admitted_route` へ渡すと、証明書の受理、到達の証拠、資源の上限、および費用入力を検証して単一の経路を選びます。
+
 ## 検査
 
 ```sh
@@ -89,7 +104,7 @@ cd solver/rust && cargo test
 cd solver/lean && lake build NecoherenceSolver NecoherenceSolverTest
 ```
 
-比較スクリプト `solver/verification/check.py` で、Lean と Rust の結果を検証用の別実装の結果と比較できます。
+比較スクリプト `solver/verification/check.py` で、Lean と Rust の結果を検証用の別実装の結果と比較できます。プロバイダ候補の検査と経路選択については、`python3 solver/verification/check_provider_route.py` で Lean と Rust の出力の一致を検証します。
 
 ## 合成のソルバー
 

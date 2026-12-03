@@ -7,7 +7,9 @@ use necoherence::semantic_exchange::encode_signature_generation;
 use necoherence::semantic_types::*;
 use necoherence::signature_admission::assemble_signature_generation;
 use necoherence::type_signatures::*;
-use necoherence_generator::renderer::{render_signature_exchange_for, JavaTarget, Target};
+use necoherence_generator::renderer::{
+    render_signature_exchange, JavaTarget, RenderOptions, Target,
+};
 
 fn sample_source() -> SourceIdentity {
     SourceIdentity {
@@ -475,6 +477,11 @@ fn rich_all_shapes_library() -> (TypeSignatureLibrary, Vec<SignatureEntrypoint>)
                 shape: SignatureDefinitionShape::Value("union_nonobj".into()),
             },
             DefinitionInput {
+                id: "def_int_std".into(),
+                wire_identity: "IntStdDef".into(),
+                shape: SignatureDefinitionShape::Value("int_std".into()),
+            },
+            DefinitionInput {
                 id: "def_empty".into(),
                 wire_identity: "EmptyUnionDef".into(),
                 shape: SignatureDefinitionShape::Value("union_empty".into()),
@@ -639,11 +646,23 @@ fn adversarial_identifiers_library() -> (TypeSignatureLibrary, Vec<SignatureEntr
                 }),
             },
         ],
-        definitions: vec![DefinitionInput {
-            id: "codec_def".into(),
-            wire_identity: "Decoder".into(),
-            shape: SignatureDefinitionShape::Value("CollidingUnion".into()),
-        }],
+        definitions: vec![
+            DefinitionInput {
+                id: "codec_def".into(),
+                wire_identity: "Decoder".into(),
+                shape: SignatureDefinitionShape::Value("CollidingUnion".into()),
+            },
+            DefinitionInput {
+                id: "type_def".into(),
+                wire_identity: "TypeDef".into(),
+                shape: SignatureDefinitionShape::Value("type".into()),
+            },
+            DefinitionInput {
+                id: "init_def".into(),
+                wire_identity: "InitDef".into(),
+                shape: SignatureDefinitionShape::Value("Initialized".into()),
+            },
+        ],
     };
     let entrypoints = vec![SignatureEntrypoint {
         identity: "entry".into(),
@@ -671,19 +690,28 @@ fn all_five_targets_render_all_shapes_and_edge_cases() {
         }),
         Target::Gleam,
     ] {
-        let rendered = render_signature_exchange_for(&target, &expected, &exchange).unwrap_or_else(
-            |failure| panic!("{target:?} failed to render all shapes: {failure:?}"),
-        );
+        let options = RenderOptions {
+            demand: None,
+            graph_asset_name: "all-shapes.graph.json.gz".into(),
+        };
+        let artifacts = render_signature_exchange(&target, &expected, &exchange, &options)
+            .unwrap_or_else(|failure| {
+                panic!("{target:?} failed to render all shapes: {failure:?}")
+            });
+        let rendered = &artifacts.primary_source;
         assert!(!rendered.is_empty(), "{target:?} rendered empty source");
+        assert!(!artifacts.compressed_graph.is_empty());
 
         match target {
             Target::Rust => {
+                assert!(artifacts.type_stub.is_none());
                 assert!(
                     rendered.contains("fn read_index()->Option<usize>{Some("),
                     "Rust renderer must emit read_index() on non-alias shapes"
                 );
                 assert!(
-                    rendered.contains("members.retain(|member|member.0!=\"$type\");"),
+                    rendered.contains("members.retain(|member|member.0!=tag);")
+                        && rendered.contains("Some(\"$type\")"),
                     "Rust Product Reject must tolerate profile.tag.key"
                 );
                 assert!(
@@ -692,6 +720,7 @@ fn all_five_targets_render_all_shapes_and_edge_cases() {
                 );
             }
             Target::Java(_) => {
+                assert!(artifacts.type_stub.is_none());
                 assert!(
                     !rendered.contains("new RawBody("),
                     "Java renderer must not emit nonexistent RawBody constructor"
@@ -706,34 +735,38 @@ fn all_five_targets_render_all_shapes_and_edge_cases() {
                 );
             }
             Target::Python => {
+                let stub = artifacts
+                    .type_stub
+                    .as_deref()
+                    .expect("Python target must emit .pyi stub");
+                assert!(rendered.contains("initialize_from_bytes"));
                 assert!(
-                    rendered.contains("base64.urlsafe_b64encode"),
-                    "Python renderer must honor UrlSafe bytes alphabet"
+                    !stub.contains("def prepare_operation(")
+                        || !stub.contains("\"def_data_op\""),
+                    "Python stub must not emit HTTP prepare_operation overload for DataOnly operation"
                 );
                 assert!(
-                    rendered.contains("withMember('$type', 'example.item.a'"),
-                    "Python TaggedUnion encode must attach InternalTag member"
-                );
-                assert!(
-                    !rendered.contains("def prepare_D_def_data_op_"),
-                    "Python renderer must not emit HTTP prepare_ helper for DataOnly operation"
-                );
-                assert!(
-                    rendered.contains("= Uninhabited"),
-                    "Python renderer must emit valid Uninhabited alias for empty TaggedUnion"
+                    stub.contains("_values.Uninhabited"),
+                    "Python stub must emit valid Uninhabited alias for empty TaggedUnion"
                 );
             }
             Target::TypeScript { .. } => {
+                let stub = artifacts
+                    .type_stub
+                    .as_deref()
+                    .expect("TypeScript target must emit .d.ts stub");
+                assert!(rendered.contains("createGeneratedRuntime"));
                 assert!(
-                    rendered.contains("Object.hasOwn(record, field.wire_name)"),
-                    "TypeScript Product encodeCarrier must use Object.hasOwn"
+                    stub.contains("readonly [key: string]: unknown;"),
+                    "TypeScript stub must emit readonly index signature for extras: Allow"
                 );
                 assert!(
-                    rendered.contains("\"Integer\" | \"String\""),
-                    "TypeScript Integer library_type must match multi-form domain"
+                    stub.contains("export type Type_union_empty_"),
+                    "TypeScript stub must emit empty TaggedUnion alias"
                 );
             }
             Target::Gleam => {
+                assert!(artifacts.type_stub.is_none());
                 assert!(
                     rendered.contains("import gleam/string"),
                     "Gleam renderer must import gleam/string when UrlSafe bytes are rendered"
@@ -773,8 +806,13 @@ fn adversarial_identifiers_render_cleanly_on_non_collision_rejecting_targets() {
             class_name: "Adversarial".into(),
         }),
     ] {
-        let rendered = render_signature_exchange_for(&target, &expected, &exchange)
+        let options = RenderOptions {
+            demand: None,
+            graph_asset_name: "adversarial.graph.json.gz".into(),
+        };
+        let artifacts = render_signature_exchange(&target, &expected, &exchange, &options)
             .unwrap_or_else(|failure| panic!("{target:?} failed adversarial render: {failure:?}"));
+        let rendered = &artifacts.primary_source;
         assert!(!rendered.is_empty());
         if matches!(target, Target::Rust) {
             assert!(

@@ -225,12 +225,15 @@ def result_source(module: str, context: str, exchange: dict) -> list[str]:
     return arms
 
 
-def case_source(number: int, case: dict) -> str:
-    module = f"generated_{number}"
+def case_source(number: int, module_number: int, asset_path: Path, case: dict) -> str:
+    module = f"generated_{module_number}"
     context = "context"
     exchange = json.loads(case["exchange"])
     raw_value.counter = 0
-    setup = [f"  let assert Ok({context}) = {module}.initialize()"]
+    setup = [
+        f"  let assert Ok(asset_bytes) = read_asset_file({gleam_string(str(asset_path))})",
+        f"  let assert Ok({context}) = {module}.initialize_from_bytes(asset_bytes)",
+    ]
     problem = exchange["composition"]["problem"]
     for index, signature in enumerate(problem["signatures"]):
         if case["providers"][index]["effect"] == "http" and case["providers"][index]["prepare"][0]["tag"] == "completed":
@@ -300,6 +303,10 @@ import necoherence/semantic_generation_runtime as runtime
 import necoherence/semantic_types as types
 import necoherence/semantic_validation as validation
 import necoherence/request_progression as progression
+import gleam/dynamic
+
+@external(erlang, "file", "read_file")
+fn read_asset_file(path: String) -> Result(BitArray, dynamic.Dynamic)
 '''
 
 
@@ -351,11 +358,8 @@ def main() -> None:
         if case["exchange"] in render_failures:
             calls.append(gleam_string(json.dumps({"case": case["case"], "progress": [], "driverFailure": render_failures[case["exchange"]]}, separators=(",", ":"))))
             continue
-        if module_number != index:
-            source = case_source(index, case).replace(f"generated_{index}", f"generated_{module_number}")
-        else:
-            source = case_source(index, case)
-        bodies.append(source)
+        asset_path = scratch / f"generated-{module_number}.graph.json.gz"
+        bodies.append(case_source(index, module_number, asset_path, case))
         calls.append(f"run_case_{index}()")
     runner = "\n".join([SUPPORT, *imports, FAILURES, *bodies, f"pub fn main() {{ io.println(\"[\" <> string.join([{', '.join(calls)}], \",\") <> \"]\") }}"])
     (execution_project / "src/generated_check.gleam").write_text(runner, encoding="utf-8")

@@ -77,7 +77,7 @@ def python_probe(exchange: str, scratch: Path) -> dict:
 
 
 def typescript_probe(exchange: str, scratch: Path) -> dict:
-    module = scratch / "generated.mts"
+    module = scratch / "generated.mjs"
     runtime = (ROOT / "packages/typescript/adapter/src/index.ts").as_uri()
     render(["--target", "typescript", "--runtime", runtime], exchange, module)
     return json.loads(command(["node", "--no-opt", "--no-sparkplug", "--no-maglev", "--import", "tsx",
@@ -99,6 +99,7 @@ def gleam_probe(exchange: str, scratch: Path) -> dict:
     try:
         generated = scratch / "generated.gleam"
         render(["--target", "gleam"], exchange, generated)
+        asset_path = scratch / "generated.graph.json.gz"
         source = generated.read_text(encoding="utf-8")
         (project / "src/generated_probe.gleam").write_text(source[source.index(gleam_cases.LICENSE_LINE):], encoding="utf-8")
         exchange_value = json.loads(exchange)
@@ -111,7 +112,8 @@ def gleam_probe(exchange: str, scratch: Path) -> dict:
         support = "\n".join([
             gleam_cases.SUPPORT, "import generated_probe",
             "pub fn setup() -> fn() -> Nil {",
-            "  let assert Ok(context) = generated_probe.initialize()", *setup, *lines,
+            f"  let assert Ok(asset_bytes) = read_asset_file({gleam_cases.gleam_string(str(asset_path))})",
+            "  let assert Ok(context) = generated_probe.initialize_from_bytes(asset_bytes)", *setup, *lines,
             f"  let providers = generated_probe.Providers({provider})",
             f"  let arguments = generated_probe.Arguments({argument})",
             "  fn() { let assert Ok(generated_probe.Completed(_, _)) = generated_probe.run(context, providers, arguments, network.empty_state()) Nil }",
@@ -136,7 +138,7 @@ impl composed::Providers for Host {
 }
 #[no_mangle]
 pub extern "C" fn probe(runs: u32) -> u32 {
-    let generation = initialize().unwrap();
+    let generation = initialize_from_bytes(include_bytes!("../generated.graph.json.gz")).unwrap();
     let prepared = composed::prepare(&generation).unwrap();
     for _ in 0..runs {
         match composed::run(&prepared, Host, composed::Arguments { argument: truth(true) }, Default::default()) {
@@ -179,6 +181,7 @@ def rust_wasm(exchange: str, scratch: Path) -> Path:
     try:
         generated = scratch / "generated.rs"
         render(["--target", "rust"], exchange, generated)
+        shutil.copy(scratch / "generated.graph.json.gz", project / "generated.graph.json.gz")
         (project / "src/lib.rs").write_text(generated.read_text(encoding="utf-8") + RUST_PROBE, encoding="utf-8")
         (project / "Cargo.toml").write_text(
             '[package]\nname="admission-once-probe"\nversion="0.0.0"\nedition="2021"\n\n[workspace]\n\n[lib]\ncrate-type=["cdylib"]\n\n'
@@ -240,13 +243,14 @@ def rust_component(name: str) -> str | None:
     return None
 
 
-def rust_coverage(exchange: str, scratch: Path) -> dict:
+def rust_coverage(exchange: str, scratch: Path) -> tuple[dict[str, int], dict[str, int]]:
     project = EXECUTION / "generated-packages/admission-once-rust-coverage"
     shutil.rmtree(project, ignore_errors=True)
     (project / "src").mkdir(parents=True)
     try:
         generated = scratch / "generated.rs"
         render(["--target", "rust"], exchange, generated)
+        shutil.copy(scratch / "generated.graph.json.gz", project / "generated.graph.json.gz")
         (project / "src/main.rs").write_text(generated.read_text(encoding="utf-8").replace("#[no_mangle]\n", "") + RUST_PROBE.replace("#[no_mangle]\npub extern \"C\" fn", "fn") + RUST_COVERAGE_MAIN, encoding="utf-8")
         (project / "Cargo.toml").write_text(
             '[package]\nname="admission-once-coverage"\nversion="0.0.0"\nedition="2021"\n\n[workspace]\n\n'
@@ -305,7 +309,7 @@ def rust_probe(exchange: str, scratch: Path) -> dict:
 
 def java_probe(exchange: str, scratch: Path) -> dict:
     library = Path(os.environ.get("NCOH_JAVA_EXECUTION_CLASSPATH",
-                                  ROOT / "packages/java/adapter/build/maven/io/github/barineco/necoherence/0.3.0/necoherence-0.3.0.jar"))
+                                  ROOT / "packages/java/adapter/build/maven/io/github/barineco/necoherence/0.4.0/necoherence-0.4.0.jar"))
     asm = Path(os.environ["NCOH_ASM_JAR"])
     agent_classes, probe_classes = scratch / "agent", scratch / "probe"
     agent_classes.mkdir()
@@ -320,12 +324,13 @@ def java_probe(exchange: str, scratch: Path) -> dict:
     command(["jar", "--create", "--file", str(agent), "--manifest", str(manifest), "-C", str(agent_classes), "."])
     generated = scratch / "GeneratedProbe.java"
     render(["--target", "java", "--java-package", "", "--java-class", "GeneratedProbe"], exchange, generated)
+    asset = scratch / "GeneratedProbe.graph.json.gz"
     classpath = os.pathsep.join((str(agent_classes), str(library)))
     quotient_sources = sorted(str(source) for root in (os.environ["NCOH_NECO_QUOTIENT_JAVA"], os.environ["NCOH_NECO_QUOTIENT_APPLICATION_JAVA"], os.environ["NCOH_NECO_QUOTIENT_RETENTION_JAVA"], os.environ["NCOH_NECO_QUOTIENT_ENCODING_JAVA"]) for source in Path(root).rglob("*.java"))
     command(["javac", "--release", "21", "-cp", classpath, "-d", str(probe_classes), str(generated), str(HERE / "java/AdmissionProbe.java"), *quotient_sources])
     run_path = os.pathsep.join((str(probe_classes), str(library)))
-    counted = json.loads(command(["java", f"-javaagent:{agent}", "-cp", run_path, "AdmissionProbe", str(RUNS), "count"]).strip())
-    allocated = json.loads(command(["java", "-Xint", "-cp", run_path, "AdmissionProbe", str(RUNS), "allocation"]).strip())
+    counted = json.loads(command(["java", f"-javaagent:{agent}", "-cp", run_path, "AdmissionProbe", str(RUNS), "count", str(asset)]).strip())
+    allocated = json.loads(command(["java", "-Xint", "-cp", run_path, "AdmissionProbe", str(RUNS), "allocation", str(asset)]).strip())
     return {**counted, **allocated}
 
 

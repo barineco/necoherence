@@ -11,7 +11,7 @@ Lean 4 の実装では、検証済みデータ型が構造体として定義さ�
 
 各定理は検証済みインスタンスを前提条件として受け取り、その値が持つ意味論を結論として証明します。したがって、検証済みインスタンスが構築できた時点で、その定理の結論が数学的に成立します。
 
-各定理の定義ファイルは、[`packages/lean/Necoherence/`](../packages/lean/Necoherence/) に収録されています。
+基本パッケージの定理は [`packages/lean/Necoherence/`](../packages/lean/Necoherence/) に、ソルバーパッケージの定理は [`solver/lean/NecoherenceSolver/`](../solver/lean/NecoherenceSolver/) にそれぞれ収録されています。
 
 ## 型付き遷移モデルに関する定理
 
@@ -48,3 +48,21 @@ Lean 4 の実装では、検証済みデータ型が構造体として定義さ�
 | `checkedWitnessSound` | 検証に合格した合成では、計画の型付けが妥当であり、全分岐でリソース経路が実行可能かつ目標が成立し、循環が存在しない | `SemanticComposition.lean` |
 | `uniqueSelectionSound` | 一意選択を要求した場合、検証に合格した合成の計画は閉包内で唯一の正規計画である | `SemanticComposition.lean` |
 | `compositionClosureSound` | 検証に合格した到達不能判定では、状態閉包が閉じており、目標に至る合成が存在しない | `SemanticComposition.lean` |
+
+## プロバイダ登録と経路選択に関する定理
+
+プロバイダ登録の証明書受理と経路選択に関する定理は基本パッケージ ( MIT License ) に、候補探索に関する定理はソルバーパッケージ ( AGPL-3.0-only ) に配置しています。
+
+| 定理名 | 内容 | 定義ファイル |
+| --- | --- | --- |
+| `admitProviderCertificate_sound` | 証明書受理が成立した登録では、規則版、出典、座標、残余集合、および再計算したダイジェストが期待値と一致する | `ProviderRoute.lean` |
+| `zeroStepGoalImpossible` | 初期マーキングは引数プレースのみを持つため、目標述語の成立には 1 段以上の遷移が必要である | `ProviderRoute.lean` |
+| `selectAdmittedRoute_selected_valid` | 選択された経路は、全段の適格性、稼働可能であること、適用条件の充足、後続で使われない射影段の不在、証明書の受理、到達の証拠の検証、動的受理の成立、および選択鍵の最小性を満たす | `ProviderRoute.lean` |
+| `selectAdmittedRoute_residual_preserves_state` | 選択結果が残余を返す場合、返却される動的受理の状態は初期状態と一致する | `ProviderRoute.lean` |
+| `selectAdmittedRoute_rejects_forged_witness` | 選択結果になる候補経路はすべて独立した検証を通過し、全候補が不通過のときは残余を返す | `ProviderRoute.lean` |
+| `selectAdmittedRoute_rejects_invalid_certificate` | 選択結果になる候補経路の全段は証明書の受理を通過し、全候補が不通過のときは残余を返す | `ProviderRoute.lean` |
+| `selectAdmittedRoute_candidate_permutation_invariant` | 候補リストの並び順を入れ替えても、選択結果の経路、ステップ配線、総費用、総需要、および到達の証拠が一致する | `ProviderRoute.lean` |
+| `selectAdmittedRoute_registration_permutation_invariant` | 登録リストの並び順を入れ替えても、選択結果の経路、ステップ配線、総費用、総需要、および到達の証拠が一致する | `ProviderRoute.lean` |
+| `subInput_replay_preserves` | 遷移を除外して縮小した入力上で再生可能かつ目標を満たす経路は、元の入力上でも再生可能かつ目標を満たす | `solver/lean/NecoherenceSolver/ProviderRouteSolver.lean` |
+| `inspectCandidates_witnesses_sound` | 候補の検査が返す全候補の到達の証拠は、構築した基本の遷移入力上で再生可能であり目標を満たす | `solver/lean/NecoherenceSolver/ProviderRouteSolver.lean` |
+| `inspectCandidates_verifies_on_routeInput` | 候補の検査が返す全候補は、基本パッケージにおける独立した経路の検証を通過する | `solver/lean/NecoherenceSolver/ProviderRouteSolver.lean` |

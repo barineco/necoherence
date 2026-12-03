@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import java.lang.management.ManagementFactory;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import necoherence.composition.SemanticExecution;
@@ -17,22 +19,23 @@ public final class AdmissionProbe {
         try { return value.get(); } catch (Exception failure) { throw new IllegalStateException(failure); }
     }
 
-    static void runOnce(GeneratedProbe.Initialized initialized) {
-        var providers = new GeneratedProbe.Providers(input -> new SemanticExecution.ProviderSuccess<>(made(() -> GeneratedProbe.ExecutionOperationOutcomeSuccess.of(true))));
-        var result = GeneratedProbe.run(initialized, providers, made(() -> GeneratedProbe.Arguments.of(true)), NetworkEffect.NetworkState.empty());
+    static void runOnce(GeneratedProbe.Runtime rt) {
+        var providers = new GeneratedProbe.Providers(input -> new SemanticExecution.ProviderSuccess<>(made(() -> GeneratedProbe.ExecutionOperationOutcomeSuccess.of(rt, true))));
+        var result = rt.run(providers, made(() -> GeneratedProbe.Arguments.of(rt, true)), NetworkEffect.NetworkState.empty());
         if (!(result instanceof GeneratedProbe.Progressed progressed && progressed.progress() instanceof GeneratedProbe.Completed))
             throw new IllegalStateException("run did not complete: " + result);
     }
 
     public static void main(String[] arguments) throws Exception {
         int runs = Integer.parseInt(arguments[0]);
-        var initialized = (GeneratedProbe.Initialized) GeneratedProbe.initialize();
+        byte[] assetBytes = Files.readAllBytes(Path.of(arguments[2]));
+        var rt = GeneratedProbe.initializeFromBytes(assetBytes);
         long[] initialization = arguments[1].equals("count") ? admissiononce.AdmissionCounter.calls() : null;
-        runOnce(initialized);
+        runOnce(rt);
         if (arguments[1].equals("count")) {
             long[] before = admissiononce.AdmissionCounter.calls();
             long jumps = admissiononce.AdmissionCounter.jumps();
-            for (int index = 0; index < runs; index++) runOnce(initialized);
+            for (int index = 0; index < runs; index++) runOnce(rt);
             long[] after = admissiononce.AdmissionCounter.calls();
             List<String> fields = new ArrayList<>();
             List<String> initializationFields = new ArrayList<>();
@@ -49,7 +52,7 @@ public final class AdmissionProbe {
         long total = 0;
         for (int index = 0; index < runs; index++) {
             long before = threads.getThreadAllocatedBytes(thread);
-            runOnce(initialized);
+            runOnce(rt);
             total += threads.getThreadAllocatedBytes(thread) - before;
         }
         System.out.println("{\"second\":" + (double) total / runs + "}");

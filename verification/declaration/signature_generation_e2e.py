@@ -13,9 +13,12 @@ ROOT = Path(__file__).resolve().parents[2]
 GENERATOR = ROOT / "verification/declaration/signature_generator/Cargo.toml"
 
 
-def generate(command: str) -> str:
+def generate(command: str, asset_path: Path | None = None) -> str:
+    argv = ["cargo", "run", "--quiet", "--manifest-path", str(GENERATOR), "--bin", "signatures", "--", command]
+    if asset_path is not None:
+        argv.append(str(asset_path))
     result = subprocess.run(
-        ["cargo", "run", "--quiet", "--manifest-path", str(GENERATOR), "--bin", "signatures", "--", command],
+        argv,
         cwd=ROOT, env=os.environ, check=True, capture_output=True, text=True,
     )
     return result.stdout
@@ -26,8 +29,6 @@ mod declaration { include!("declaration.rs"); }
 mod composed { include!("composed.rs"); }
 mod synthetic { include!("synthetic.rs"); }
 use necoherence::semantic_codegen_runtime as rt;
-use necoherence::network_effect as network;
-use necoherence::request_progression::{ExecutionHandle, RequestIdentity};
 use necoherence::semantic_composition::OutcomeId;
 use necoherence::semantic_execution as execution;
 use std::sync::{Arc, Mutex};
@@ -79,10 +80,10 @@ impl composition::Providers for Recovery {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
- let generation = declaration::initialize()?;
+ let generation = declaration::initialize_from_bytes(include_bytes!("../declaration.graph.json.gz"))?;
  let expected_graph = necoherence::signature_admission::check_type_signatures(&generation.input().signatures)?;
  assert!(declaration::graph(&generation) == &expected_graph);
- let cx = declaration::Context::new(&generation);
+ let cx = declaration::initialize(&generation)?;
  for value in [false, true] {
   let encoded = declaration::WireValue::write_wire(&declaration::truth(value), &cx)?;
   let reference = &declaration::graph(&generation).nodes.iter().find(|node| node.reference.definition_name.as_ref() == "truth").ok_or("truth reference")?.reference;
@@ -91,17 +92,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
  }
  let annotation = declaration::annotations(&generation).first().ok_or("group annotation")?;
  assert!(annotation.value == necoherence::semantic_types::JsonValue::Str("generated group description".into()));
-let encodes = Arc::new(AtomicUsize::new(0));
-let decodes = Arc::new(AtomicUsize::new(0));
-let execution::BindingPreparedCall::Completed(outcome, _) = declaration::exampleoperation_prepare(example_binding(0, encodes.clone(), decodes.clone()), declaration::ExampleOperationInput { input: Some(rt::JsonValue::Bool(true)) }).map_err(|failure| format!("{failure:?}"))? else { return Err("external completion started an effect".into()) };
-assert!(outcome.0 == "refused");
-let success_rejected = declaration::exampleoperation_prepare(example_binding(1, encodes.clone(), decodes.clone()), declaration::ExampleOperationInput { input: Some(rt::JsonValue::Bool(false)) }).is_err();
-assert!(success_rejected);
-let mismatch_rejected = declaration::exampleoperation_prepare(example_binding(2, encodes.clone(), decodes.clone()), declaration::ExampleOperationInput { input: Some(rt::JsonValue::Bool(false)) }).is_err();
-assert!(mismatch_rejected);
-assert!((encodes.load(Ordering::SeqCst), decodes.load(Ordering::SeqCst)) == (0, 0));
+ let encodes = Arc::new(AtomicUsize::new(0));
+ let decodes = Arc::new(AtomicUsize::new(0));
+ let execution::BindingPreparedCall::Completed(outcome, _) = declaration::exampleoperation_prepare(example_binding(0, encodes.clone(), decodes.clone()), declaration::ExampleOperationInput { input: Some(rt::JsonValue::Bool(true)) }).map_err(|failure| format!("{failure:?}"))? else { return Err("external completion started an effect".into()) };
+ assert!(outcome.0 == "refused");
+ let success_rejected = declaration::exampleoperation_prepare(example_binding(1, encodes.clone(), decodes.clone()), declaration::ExampleOperationInput { input: Some(rt::JsonValue::Bool(false)) }).is_err();
+ assert!(success_rejected);
+ let mismatch_rejected = declaration::exampleoperation_prepare(example_binding(2, encodes.clone(), decodes.clone()), declaration::ExampleOperationInput { input: Some(rt::JsonValue::Bool(false)) }).is_err();
+ assert!(mismatch_rejected);
+ assert!((encodes.load(Ordering::SeqCst), decodes.load(Ordering::SeqCst)) == (0, 0));
 
- let generation = composed::initialize()?;
+ let generation = composed::initialize_from_bytes(include_bytes!("../composed.graph.json.gz"))?;
  let calls = Arc::new(Mutex::new(Vec::new()));
  let recovery = Recovery { calls: calls.clone() };
  let prepared = composition::prepare(&generation).map_err(|failure| format!("{failure:?}"))?;
@@ -109,8 +110,8 @@ assert!((encodes.load(Ordering::SeqCst), decodes.load(Ordering::SeqCst)) == (0, 
  assert!(output.result == composed::truth(false));
  assert!(*calls.lock().unwrap() == ["ExampleOperation", "handler"]);
 
- let generation = synthetic::initialize()?;
- let cx = synthetic::Context::new(&generation);
+ let generation = synthetic::initialize_from_bytes(include_bytes!("../synthetic.graph.json.gz"))?;
+ let cx = synthetic::initialize(&generation)?;
  let reference = &synthetic::graph(&generation).nodes.iter().find(|node| node.reference.definition_name.as_ref() == "truth").ok_or("truth reference")?.reference;
  for (key, text) in [("kind", "example.test#main"), ("label", "preserved")] {
   let wire = rt::JsonValue::Obj(vec![(key.into(), rt::JsonValue::Str(text.into()))]);
@@ -127,7 +128,6 @@ assert!((encodes.load(Ordering::SeqCst), decodes.load(Ordering::SeqCst)) == (0, 
 def run() -> None:
     without_handler = json.loads(generate("no-handler"))
     assert without_handler["status"] in {"Unreachable", "Unknown"}
-    # The build guard accepts cargo packages only under the workspace root, so the package is made under ROOT and removed on exit.
     with tempfile.TemporaryDirectory(prefix="ncoh-signature-smoke-", dir=ROOT) as directory:
         path = Path(directory)
         (path / "src").mkdir()
@@ -135,9 +135,9 @@ def run() -> None:
             '[package]\nname="signature_generation_smoke"\nversion="0.1.0"\nedition="2021"\n'
             f'[dependencies]\nnecoherence={{path={json.dumps(str(ROOT / "packages/rust/adapter"))}}}\n', encoding="utf-8",
         )
-        (path / "src/declaration.rs").write_text(generate("render"), encoding="utf-8")
-        (path / "src/composed.rs").write_text(generate("render-composition"), encoding="utf-8")
-        (path / "src/synthetic.rs").write_text(generate("render-synthetic"), encoding="utf-8")
+        (path / "src/declaration.rs").write_text(generate("render", path / "declaration.graph.json.gz"), encoding="utf-8")
+        (path / "src/composed.rs").write_text(generate("render-composition", path / "composed.graph.json.gz"), encoding="utf-8")
+        (path / "src/synthetic.rs").write_text(generate("render-synthetic", path / "synthetic.graph.json.gz"), encoding="utf-8")
         (path / "src/main.rs").write_text(CONSUMER, encoding="utf-8")
         result = subprocess.run(["cargo", "run", "--quiet", "--manifest-path", str(path / "Cargo.toml")], cwd=ROOT, env=os.environ, capture_output=True, text=True)
         if result.returncode:

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 name = "necoherence-generator"
-version = "0.3.0"
+version = "0.4.0"
 defaultTargets = ["NecoherenceGenerator", "NecoherenceGeneratorTest"]
 
 [[require]]
@@ -11,7 +11,7 @@ path = "../../packages/lean"
 
 [[lean_lib]]
 name = "NecoherenceGenerator"
-roots = ["NecoherenceGenerator.SemanticRenderer", "NecoherenceGenerator.SignatureGeneration", "NecoherenceGenerator.SignatureFailureJson"]
+roots = ["NecoherenceGenerator.SemanticRenderer", "NecoherenceGenerator.SignatureGeneration", "NecoherenceGenerator.SignatureFailureJson", "NecoherenceGenerator.StructuralQuotient", "NecoherenceGenerator.DemandMaterialization"]
 
 [[lean_lib]]
 name = "NecoherenceGeneratorTest"

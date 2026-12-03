@@ -159,6 +159,11 @@ pub fn generator_failure_value(failure: &RenderFailure) -> Value {
     match failure {
         RenderFailure::Admission(failure) => admission_failure_value(failure),
         RenderFailure::Generation(failure) => generation_failure_value(failure),
+        RenderFailure::InvalidDemand { kind, id } => json!({
+            "kind": "invalid_demand",
+            "reason": kind.reason_code(),
+            "target": id,
+        }),
         other => json!({"kind": "rendering", "reason": variant_name(other)}),
     }
 }

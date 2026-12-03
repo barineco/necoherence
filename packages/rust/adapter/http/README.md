@@ -1,4 +1,6 @@
-# necoherence-http-adapter ( Rust )
+# Necoherence の HTTP アダプター (Rust)
+
+[プロジェクトの概要](../../../../README.md)
 
 コアパッケージ ( `necoherence` ) が生成した HTTP 通信の指示を実際に送信し、その応答を観測結果として返す Rust 用アダプターです。
 
@@ -11,7 +13,7 @@
 利用元のプロジェクトにある `Cargo.toml` の `[dependencies]` に、次の一行を加えます。
 
 ```toml
-necoherence-http-adapter = "0.3.0"
+necoherence-http-adapter = "0.4.0"
 ```
 
 ## 使い方
@@ -171,7 +173,7 @@ pub trait CancellationPort: Send + Sync {
 }
 ```
 
-取り消しの `request` は handle だけを受け取ります。命令の権限と取り消し機構の権限の照合は、アダプターが `request` の前に行います。
+取り消しの `request` は handle だけを受け取ります。命令の capability と port の capability の照合は、アダプターが `request` の前に行います。
 
 port でパニックが発生した場合、アダプターはパニックを捕捉し、`HostRuntimeFailure` の失敗の値に変換します。
 
@@ -254,4 +256,4 @@ cargo test
 
 ## ライセンス
 
-MIT
+[MIT License](LICENSE)

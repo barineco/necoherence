@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "verification" / "declaration"))
 import signature_admission_exhaustive as exhaustive  # noqa: E402
-JAVA_LIBRARY = Path(os.environ.get("NCOH_JAVA_EXECUTION_CLASSPATH", ROOT / "packages/java/adapter/build/maven/io/github/barineco/necoherence/0.3.0/necoherence-0.3.0.jar"))
+JAVA_LIBRARY = Path(os.environ.get("NCOH_JAVA_EXECUTION_CLASSPATH", ROOT / "packages/java/adapter/build/maven/io/github/barineco/necoherence/0.4.0/necoherence-0.4.0.jar"))
 
 
 def command(argv, *, cwd=ROOT):
@@ -39,7 +39,7 @@ def carrier(owner, exchange, type_id, value):
     if shape == "Boolean": return "true" if value else "false"
     if shape == "String": return java_string(value)
     if shape == "Unit": return "Unit.VALUE"
-    return f"{owner}.Type{pascal(type_id)}.decode({java_string(json.dumps(value, separators=(',', ':')))})"
+    return f"{owner}.Type{pascal(type_id)}.decode(rt,{java_string(json.dumps(value, separators=(',', ':')))})"
 
 
 def typed_slot(owner, exchange, contract, value):
@@ -70,7 +70,8 @@ def outcome(owner, exchange, signature, description, fallback=False):
         value = supplied.get(port["id"], {"tag":"present","value":False})
         values.append(typed_slot(owner, exchange, port["contract"], value))
     wire = function_name(exchange, signature)
-    return f"made(() -> {owner}.{wire}Outcome{pascal(selected['id'])}.of({','.join(values)}))"
+    arg_comma = "," if values else ""
+    return f"made(() -> {owner}.{wire}Outcome{pascal(selected['id'])}.of(rt{arg_comma}{','.join(values)}))"
 
 
 def attempt(value):
@@ -111,21 +112,22 @@ def json_value(expression, exchange, type_id):
     if shape == "Boolean": return f"String.valueOf({expression})"
     if shape == "String": return f"quote({expression})"
     if shape == "Unit": return '"null"'
-    return f"{expression}.encode()"
+    return f"{expression}.encode(rt)"
 
 
 def slot_json(expression, exchange, contract):
     present = f"slotPresent({json_value(expression, exchange, contract['type_id'])})"
     if contract["required"] and not contract["nullable"]: return present
-    if not contract["required"] and contract["nullable"]: return f"slot({expression},{java_string('null')})"
-    if contract["required"]: return f"nullable({expression})"
-    return f"optional({expression})"
+    if not contract["required"] and contract["nullable"]: return f"slot(rt,{expression},{java_string('null')})"
+    if contract["required"]: return f"nullable(rt,{expression})"
+    return f"optional(rt,{expression})"
 
 
-def consumer(owner, case, exchange):
+def consumer(owner, case, exchange, asset_path):
     problem = exchange["composition"]["problem"]
     supplied = {value["id"]: value["value"] for value in case["arguments"]}
     arguments = [typed_slot(owner, exchange, value["contract"], supplied[value["id"]]) for value in problem["initial_inputs"] if value["source"]["tag"] == "Argument"]
+    arg_comma = "," if arguments else ""
     observations = ",".join(observation(case, value) for value in case["observations"])
     goal = problem["goal"]["outputs"][0]
     result_arms = [f'''if(result instanceof {owner}.Success success)return "{{\\"tag\\":\\"success\\",\\"outcome\\":[[\\"{goal['id']}\\","+{slot_json('success.values().result()', exchange, goal['contract'])}+"]]}}";''']
@@ -133,6 +135,8 @@ def consumer(owner, case, exchange):
         name = pascal(failure["id"]) + "Failure"
         result_arms.append(f'''if(result instanceof {owner}.{name} failure)return "{{\\"tag\\":\\"failure\\",\\"embedding\\":\\"{failure['id']}\\",\\"value\\":"+{slot_json('failure.value()', exchange, failure['contract'])}+"}}";''')
     return f'''
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.*;
 import necoherence.composition.SemanticComposition;
 import necoherence.core.Nat;
@@ -145,21 +149,22 @@ import necoherence.comparison.NetworkFailureJson;
 import necoherence.comparison.ValueFailureJson;
 import necoherence.semantic.SemanticValues;
 import necoherence.semantic.SemanticValues.*;
+import necoherence.semantic.TypeSignatures;
 public final class Consumer {{
  @FunctionalInterface interface Throwing<T>{{T get()throws Exception;}}
  static <T>T made(Throwing<T> value){{try{{return value.get();}}catch(Exception failure){{throw new RuntimeException(failure);}}}}
  static String quote(String value){{return "\\\""+value.replace("\\\\","\\\\\\\\").replace("\\\"","\\\\\\\"")+"\\\"";}}
  static String slotPresent(String value){{return "{{\\"tag\\":\\"present\\",\\"value\\":"+value+"}}";}}
- static String slot(Slot<?> value,String nullTag)throws Exception{{if(value instanceof Absent<?>)return "{{\\"tag\\":\\"absent\\"}}";if(value instanceof NullSlot<?>)return "{{\\"tag\\":"+quote(nullTag)+"}}";Object item=((Present<?>)value).value();return slotPresent(item instanceof Boolean?String.valueOf(item):item instanceof String?quote((String)item):item.getClass().getMethod("encode").invoke(item).toString());}}
- static String nullable(Nullable<?> value)throws Exception{{if(value instanceof Null<?>)return "{{\\"tag\\":\\"null\\"}}";Object item=((NonNull<?>)value).value();return slotPresent(item instanceof Boolean?String.valueOf(item):item instanceof String?quote((String)item):item.getClass().getMethod("encode").invoke(item).toString());}}
- static String optional(Optional<?> value)throws Exception{{if(value.isEmpty())return "{{\\"tag\\":\\"absent\\"}}";Object item=value.get();return slotPresent(item instanceof Boolean?String.valueOf(item):item instanceof String?quote((String)item):item.getClass().getMethod("encode").invoke(item).toString());}}
+ static String slot({owner}.Runtime rt,Slot<?> value,String nullTag)throws Exception{{if(value instanceof Absent<?>)return "{{\\"tag\\":\\"absent\\"}}";if(value instanceof NullSlot<?>)return "{{\\"tag\\":"+quote(nullTag)+"}}";Object item=((Present<?>)value).value();return slotPresent(item instanceof Boolean?String.valueOf(item):item instanceof String?quote((String)item):item.getClass().getMethod("encode",{owner}.Runtime.class).invoke(item,rt).toString());}}
+ static String nullable({owner}.Runtime rt,Nullable<?> value)throws Exception{{if(value instanceof Null<?>)return "{{\\"tag\\":\\"null\\"}}";Object item=((NonNull<?>)value).value();return slotPresent(item instanceof Boolean?String.valueOf(item):item instanceof String?quote((String)item):item.getClass().getMethod("encode",{owner}.Runtime.class).invoke(item,rt).toString());}}
+ static String optional({owner}.Runtime rt,Optional<?> value)throws Exception{{if(value.isEmpty())return "{{\\"tag\\":\\"absent\\"}}";Object item=value.get();return slotPresent(item instanceof Boolean?String.valueOf(item):item instanceof String?quote((String)item):item.getClass().getMethod("encode",{owner}.Runtime.class).invoke(item,rt).toString());}}
  static String array(List<?> values){{var rows=new ArrayList<String>();for(Object value:values)rows.add(structured(value));return "["+String.join(",",rows)+"]";}}
  static String nested(String tag,Object...args){{return "{{\\"tag\\":"+quote(tag)+",\\"args\\":"+array(List.of(args))+"}}";}}
  static String structured(Object value){{if(value==null)return "null";if(value instanceof String text)return quote(text);if(value instanceof Boolean flag)return String.valueOf(flag);if(value instanceof java.math.BigInteger number)return quote(number.toString());if(value instanceof List<?> list)return array(list);if(value instanceof WireValue wire)return SemanticValues.encodeWire(wire);if(value.getClass().isRecord()){{try{{var components=value.getClass().getRecordComponents();if(components.length==1&&components[0].getName().equals("value")&&value.getClass().getSimpleName().endsWith("Id"))return structured(components[0].getAccessor().invoke(value));var fields=new ArrayList<String>();for(var component:components)fields.add(quote(component.getName())+":"+structured(component.getAccessor().invoke(value)));return "{{"+String.join(",",fields)+"}}";}}catch(ReflectiveOperationException failure){{throw new RuntimeException(failure);}}}}return quote(value.toString());}}
  static String preparation(SemanticComposition.CompositionInputFailure value){{if(value instanceof SemanticComposition.BasisMismatch)return nested("basisMismatch");if(value instanceof SemanticComposition.DuplicateIdentity x)return nested("duplicateIdentity",x.kind(),x.identity());if(value instanceof SemanticComposition.UnresolvedType x)return nested("unresolvedType",x.reference());if(value instanceof SemanticComposition.UnresolvedFunction x)return nested("unresolvedFunction",x.reference());if(value instanceof SemanticComposition.InvalidSignature x)return nested("invalidSignature",x.reference(),x.reason());if(value instanceof SemanticComposition.InvalidInitialValue x)return nested("invalidInitialValue",x.id().value(),x.failure());if(value instanceof SemanticComposition.SiteEffectNotPermitted x)return nested("siteEffectNotPermitted",x.site(),x.effect());if(value instanceof SemanticComposition.TransformNotPermitted x)return nested("transformNotPermitted",x.function());if(value instanceof SemanticComposition.EmptyGoal)return nested("emptyGoal");if(value instanceof SemanticComposition.GoalSourceConstraintUndefined x)return nested("goalSourceConstraintUndefined",x.port(),x.constraint());if(value instanceof SemanticComposition.FailureEmbeddingOriginUndefined x)return nested("failureEmbeddingOriginUndefined",x.embedding(),x.origin());if(value instanceof SemanticComposition.ConstructionNotProduct x)return nested("constructionNotProduct",x.identity(),x.typeRef());if(value instanceof SemanticComposition.FieldConstraintUnknownField x)return nested("fieldConstraintUnknownField",x.identity(),x.field());if(value instanceof SemanticComposition.ConstrainedNestedField x)return nested("constrainedNestedField",x.identity(),x.field());if(value instanceof SemanticComposition.ConstructionFieldSourceUndefined x)return nested("constructionFieldSourceUndefined",x.identity(),x.constraint());if(value instanceof SemanticComposition.NestedFieldUndeclared x)return nested("nestedFieldUndeclared",x.identity(),x.field());if(value instanceof SemanticComposition.NestedConstructionMismatch x)return nested("nestedConstructionMismatch",x.identity(),x.field(),x.nested(),x.typeRef());if(value instanceof SemanticComposition.CyclicConstruction x)return nested("cyclicConstruction",x.identity());if(value instanceof SemanticComposition.ExplicitSiteOrderInvalid x)return nested("explicitSiteOrderInvalid",x.before(),x.after());if(value instanceof SemanticComposition.InvalidEmptyTypeClosure x)return nested("invalidEmptyTypeClosure",x.failure());if(value instanceof SemanticComposition.InvalidLibrary x)return nested("invalidLibrary",x.failure());return nested("invalidResourceDeclaration",((SemanticComposition.InvalidResourceDeclaration)value).reason());}}
  static String failure(SemanticExecution.ExecutionFailure f){{if(f instanceof SemanticExecution.InvalidPlan x)return "{{\\"tag\\":\\"invalidPlan\\",\\"condition\\":"+quote(x.condition())+"}}";if(f instanceof SemanticExecution.ProviderFailure x)return "{{\\"tag\\":\\"provider\\",\\"site\\":"+quote(x.site().value())+",\\"message\\":"+quote(x.message())+"}}";if(f instanceof SemanticExecution.NetworkTerminal x){{var t=x.terminal();var failed=t.outcome() instanceof NetworkEffect.NetworkOutcome.Failed y?y.failure():null;String stage=failed==null?"null":quote(failed.stage().name()),cause=failed==null?"null":quote(failed.cause().getClass().getSimpleName());String reason=t.effect() instanceof NetworkEffect.EffectStatus.Unknown y?quote(y.reason().name()):"null";return "{{\\"tag\\":\\"networkTerminal\\",\\"outcome\\":"+quote(t.outcome().getClass().getSimpleName())+",\\"stage\\":"+stage+",\\"cause\\":"+cause+",\\"effect\\":"+quote(t.effect().getClass().getSimpleName())+",\\"reason\\":"+reason+"}}";}}if(f instanceof SemanticExecution.Network x)return "{{\\"tag\\":\\"network\\",\\"detail\\":"+SemanticValues.encodeWire(NetworkFailureJson.render(x.failure()))+"}}";if(f instanceof SemanticExecution.Value x)return "{{\\"tag\\":\\"value\\",\\"detail\\":"+SemanticValues.encodeWire(ValueFailureJson.render(x.failure()))+"}}";return "{{\\"tag\\":\\"generatedFailure\\",\\"detail\\":"+quote(f.toString())+"}}";}}
- static String result({owner}.Result result)throws Exception{{{''.join(result_arms)}throw new IllegalStateException();}}
- public static void main(String[] args)throws Exception{{var providers={providers(owner, exchange, case)};var arguments={owner}.Arguments.of({','.join(arguments)});var initialized={owner}.initialize();if(initialized instanceof {owner}.InitializeRejected rejected){{if(rejected.failure().compositionInputFailure()==null)throw rejected.failure();System.out.println("{{\\"case\\":"+quote({java_string(case['case'])})+",\\"progress\\":[],\\"failure\\":{{\\"tag\\":\\"preparation\\",\\"detail\\":"+preparation(rejected.failure().compositionInputFailure())+"}}}}");return;}}Object current={owner}.run(({owner}.Initialized)initialized,providers,arguments,NetworkEffect.NetworkState.empty());var observations=List.<SemanticExecution.ExecutionObservation>of({observations});int index=0;var progress=new ArrayList<String>();while(current instanceof {owner}.Progressed progressed && progressed.progress() instanceof {owner}.Pending pending){{progress.add("{{\\"tag\\":\\"pending\\",\\"instruction\\":\\""+(pending.instruction() instanceof SemanticExecution.Send?"send":"observe")+"\\"}}");current={owner}.resume(pending.execution(),observations.get(index++));}}String prefix="{{\\"case\\":"+quote({java_string(case['case'])})+",\\"progress\\":["+String.join(",",progress)+"]";if(current instanceof {owner}.Rejected rejected)System.out.println(prefix+",\\"failure\\":"+failure(rejected.failure().cause())+"}}");else if(current instanceof {owner}.ResumeRejected rejected)System.out.println(prefix+",\\"failure\\":"+failure(rejected.failure().cause())+"}}");else{{var completed=({owner}.Completed)(({owner}.Progressed)current).progress();progress.add("{{\\"tag\\":\\"completed\\"}}");prefix="{{\\"case\\":"+quote({java_string(case['case'])})+",\\"progress\\":["+String.join(",",progress)+"]";System.out.println(prefix+",\\"result\\":"+result(completed.result())+"}}");}}}}
+ static String result({owner}.Runtime rt,{owner}.Result result)throws Exception{{{''.join(result_arms)}throw new IllegalStateException();}}
+ public static void main(String[] args)throws Exception{{final {owner}.Runtime rt;try{{rt={owner}.initializeFromBytes(Files.readAllBytes(Path.of({java_string(str(asset_path))})));}}catch(TypeSignatures.CompressedGraphFailure err){{if(err.generationFailure()!=null&&err.generationFailure().compositionInputFailure()!=null){{System.out.println("{{\\"case\\":"+quote({java_string(case['case'])})+",\\"progress\\":[],\\"failure\\":{{\\"tag\\":\\"preparation\\",\\"detail\\":"+preparation(err.generationFailure().compositionInputFailure())+"}}}}");return;}}throw err;}}var providers={providers(owner, exchange, case)};var arguments={owner}.Arguments.of(rt{arg_comma}{','.join(arguments)});Object current=rt.run(providers,arguments,NetworkEffect.NetworkState.empty());var observations=List.<SemanticExecution.ExecutionObservation>of({observations});int index=0;var progress=new ArrayList<String>();while(current instanceof {owner}.Progressed progressed && progressed.progress() instanceof {owner}.Pending pending){{progress.add("{{\\"tag\\":\\"pending\\",\\"instruction\\":\\""+(pending.instruction() instanceof SemanticExecution.Send?"send":"observe")+"\\"}}");current=rt.resume(pending.execution(),observations.get(index++));}}String prefix="{{\\"case\\":"+quote({java_string(case['case'])})+",\\"progress\\":["+String.join(",",progress)+"]";if(current instanceof {owner}.Rejected rejected)System.out.println(prefix+",\\"failure\\":"+failure(rejected.failure().cause())+"}}");else if(current instanceof {owner}.ResumeRejected rejected)System.out.println(prefix+",\\"failure\\":"+failure(rejected.failure().cause())+"}}");else{{var completed=({owner}.Completed)(({owner}.Progressed)current).progress();progress.add("{{\\"tag\\":\\"completed\\"}}");prefix="{{\\"case\\":"+quote({java_string(case['case'])})+",\\"progress\\":["+String.join(",",progress)+"]";System.out.println(prefix+",\\"result\\":"+result(rt,completed.result())+"}}");}}}}
 }}
 '''
 
@@ -179,7 +184,8 @@ for number, case in enumerate(document["cases"]):
         command(["cargo", "run", "--quiet", "--locked", "--manifest-path", str(ROOT / "generator/rust/Cargo.toml"), "--bin", "necoherence-generate", "--",
                  "--target", "java", "--java-package", "", "--java-class", owner, "--expected", str(expected_path), "--input", str(exchange_path),
                  "--output", str(project / f"{owner}.java")])
-        (project / "Consumer.java").write_text(consumer(owner, case, exchange))
+        asset_path = project / f"{owner}.graph.json.gz"
+        (project / "Consumer.java").write_text(consumer(owner, case, exchange, asset_path))
         command(["javac", "--release", "21", "-cp", classpath, "-sourcepath", os.pathsep.join((os.environ["NCOH_NECO_QUOTIENT_JAVA"], os.environ["NCOH_NECO_QUOTIENT_APPLICATION_JAVA"], os.environ["NCOH_NECO_QUOTIENT_RETENTION_JAVA"], os.environ["NCOH_NECO_QUOTIENT_ENCODING_JAVA"])), "-d", str(project), str(project / f"{owner}.java"), str(project / "Consumer.java")])
         rows.append(json.loads(command(["java", "-cp", os.pathsep.join((str(project), classpath)), "Consumer"])))
     except Exception as failure: rows.append({"case":case["case"],"progress":[],"driverFailure":f"{failure.__class__.__name__}: {failure}"})

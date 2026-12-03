@@ -3,7 +3,7 @@
 
 [package]
 name = "necoherence-generator"
-version = "0.3.2"
+version = "0.4.0"
 edition = "2021"
 license = "AGPL-3.0-only"
 description = "Code generation tools for necoherence"
@@ -24,8 +24,8 @@ name = "necoherence-generate"
 path = "src/bin/necoherence_generate.rs"
 
 [dependencies]
-necoherence = { version = "0.3.2", path = "../../packages/rust/adapter" }
-neco-quotient-certificate = "=0.2.0"
+necoherence = { version = "0.4.0", path = "../../packages/rust/adapter" }
+neco-quotient-certificate = "=0.3.0"
 serde = "1"
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 

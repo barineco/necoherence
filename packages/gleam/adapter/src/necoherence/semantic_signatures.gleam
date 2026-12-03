@@ -11,6 +11,7 @@ import gleam/string
 import neco_quotient_certificate/admission as quotient
 import neco_quotient_certificate/certificate as quotient_certificate
 import neco_quotient_certificate/digest as quotient_digest
+import neco_quotient_certificate/failure as quotient_failure
 import neco_quotient_certificate/rule_table as quotient_rule_table
 import neco_quotient_certificate/source as quotient_source
 import necoherence/admission_failure as admission
@@ -201,7 +202,7 @@ type GenerationProjections {
   )
 }
 
-/// 合成の goal が実行結果として観測させる量の族の宣言。成功時の出力、失敗の埋め込み、最終的な資源の要求、中断とネットワーク指示の列、残余 ( residual ) の集合、型付き実行失敗の種類、結果の来歴を定める。値はキーを整列した JSON 文字列で保持する。
+/// Declared observation family for a composition goal, stored as canonical JSON.
 pub opaque type GoalObservations {
   GoalObservations(canonical: String)
 }
@@ -2452,6 +2453,13 @@ pub fn inclusion_shapes(
   Ok(#(source, destination))
 }
 
+pub fn has_type(library: AdmittedLibrary, id: String) -> Bool {
+  option.is_some(validation.indexed_type(
+    library.prepared,
+    type_ref(library, id),
+  ))
+}
+
 pub fn validate_value(
   library: AdmittedLibrary,
   id: String,
@@ -3641,6 +3649,65 @@ pub fn admit_generation(
   check_generation_context(context)
 }
 
+pub const default_max_decompressed_bytes = 67_108_864
+
+pub type CompressedGraphFailure {
+  AssetDigestMismatch(expected: String, actual: String)
+  Decompression(detail: String)
+  SizeLimitExceeded(limit: Int, observed: Int)
+  InvalidUtf8(detail: String)
+  Admission(failure: AdmissionFailure)
+}
+
+pub fn compressed_graph_sha256(bytes: BitArray) -> String {
+  native.sha256_bytes(bytes)
+}
+
+pub fn gunzip_single_member(
+  compressed_bytes: BitArray,
+  max_bytes: Int,
+) -> Result(BitArray, CompressedGraphFailure) {
+  case native.gunzip_single_member(compressed_bytes, max_bytes) {
+    Ok(bytes) -> Ok(bytes)
+    Error(native.NativeDecompression(detail)) -> Error(Decompression(detail))
+    Error(native.NativeSizeLimitExceeded(limit, observed)) ->
+      Error(SizeLimitExceeded(limit, observed))
+  }
+}
+
+pub fn admit_compressed_generation(
+  expected_json: String,
+  expected_asset_sha256: String,
+  compressed_bytes: BitArray,
+) -> Result(CheckedGeneration, CompressedGraphFailure) {
+  admit_compressed_generation_with_limit(
+    expected_json,
+    expected_asset_sha256,
+    compressed_bytes,
+    default_max_decompressed_bytes,
+  )
+}
+
+pub fn admit_compressed_generation_with_limit(
+  expected_json: String,
+  expected_asset_sha256: String,
+  compressed_bytes: BitArray,
+  max_bytes: Int,
+) -> Result(CheckedGeneration, CompressedGraphFailure) {
+  let actual = compressed_graph_sha256(compressed_bytes)
+  case actual == expected_asset_sha256 {
+    False -> Error(AssetDigestMismatch(expected_asset_sha256, actual))
+    True -> {
+      use raw <- result.try(gunzip_single_member(compressed_bytes, max_bytes))
+      use text <- result.try(result.map_error(
+        native.utf8_from_bytes(raw),
+        InvalidUtf8,
+      ))
+      result.map_error(admit_generation(expected_json, text), Admission)
+    }
+  }
+}
+
 fn composition_wire_failure(failure: Failure) -> Failure {
   case failure {
     Wire(decode.SyntaxFailure([], condition)) ->
@@ -3681,6 +3748,276 @@ fn generation_basis_decoder(
       decode_failure,
     )
   }
+}
+
+pub const materialization_scope_schema = "ncoh-materialization-scope@1"
+
+const materialization_rule_revision = "ncoh-materialization-scope@1"
+
+const materialization_operation = "admit_materialization_requirement"
+
+pub type DefinitionKind {
+  ValueDefinition
+  MessageDefinition
+  OperationDefinition
+  SymbolDefinition
+}
+
+pub type MaterializedDefinition {
+  MaterializedDefinition(
+    definition_id: String,
+    wire_identity: String,
+    kind: DefinitionKind,
+  )
+}
+
+pub type MaterializedType {
+  MaterializedType(type_id: String, type_name: String, type_ref: types.TypeRef)
+}
+
+pub type MaterializationLookup(a) {
+  Materialized(value: a)
+  NotMaterialized(target_ref: String, materialized_scope_digest: String)
+  UnknownTarget(target_ref: String)
+}
+
+pub type MaterializationManifest {
+  MaterializationManifest(
+    definitions: List(String),
+    entrypoints: List(String),
+    public_types: List(String),
+    types: List(String),
+  )
+}
+
+pub type MaterializationRequirement {
+  MaterializationRequirement(
+    basis: GenerationRequirement,
+    materialized_scope_digest: String,
+  )
+}
+
+pub type MaterializationRequirementMismatch {
+  MaterializationRequirementMismatch(
+    held: MaterializationRequirement,
+    required: MaterializationRequirement,
+    mismatch: quotient_failure.Mismatch(String),
+  )
+}
+
+pub type MaterializationScopeEvidence {
+  MaterializationScopeEvidence(
+    admitted_basis: GenerationRequirement,
+    manifest: MaterializationManifest,
+  )
+}
+
+pub opaque type CheckedMaterializationScope {
+  CheckedMaterializationScope(
+    requirement: MaterializationRequirement,
+    manifest: MaterializationManifest,
+    admission: quotient.Checked(
+      String,
+      String,
+      MaterializationRequirement,
+      Nil,
+      Nil,
+      MaterializationScopeEvidence,
+    ),
+  )
+}
+
+pub fn checked_materialization_requirement(
+  scope: CheckedMaterializationScope,
+) -> MaterializationRequirement {
+  scope.requirement
+}
+
+pub fn checked_materialization_manifest(
+  scope: CheckedMaterializationScope,
+) -> MaterializationManifest {
+  scope.manifest
+}
+
+fn sort_unique_strings(items: List(String)) -> List(String) {
+  items
+  |> list.unique
+  |> list.sort(string.compare)
+}
+
+pub fn canonical_materialization_manifest(
+  manifest: MaterializationManifest,
+) -> MaterializationManifest {
+  MaterializationManifest(
+    definitions: sort_unique_strings(manifest.definitions),
+    entrypoints: sort_unique_strings(manifest.entrypoints),
+    public_types: sort_unique_strings(manifest.public_types),
+    types: sort_unique_strings(manifest.types),
+  )
+}
+
+fn encode_string_list(items: List(String)) -> String {
+  "[" <> string.join(list.map(items, values.encode_string), ",") <> "]"
+}
+
+fn encode_optional_string(value: Option(String)) -> String {
+  case value {
+    None -> "null"
+    Some(text) -> values.encode_string(text)
+  }
+}
+
+pub fn materialized_scope_digest(manifest: MaterializationManifest) -> String {
+  let c = canonical_materialization_manifest(manifest)
+  let encoded =
+    string.concat([
+      "{\"definitions\":",
+      encode_string_list(c.definitions),
+      ",\"entrypoints\":",
+      encode_string_list(c.entrypoints),
+      ",\"public_types\":",
+      encode_string_list(c.public_types),
+      ",\"schema\":",
+      values.encode_string(materialization_scope_schema),
+      ",\"types\":",
+      encode_string_list(c.types),
+      "}",
+    ])
+  native.sha256_utf8(encoded)
+}
+
+pub fn canonical_basis_digest(basis: GenerationRequirement) -> String {
+  let profile =
+    string.concat([
+      "{\"content_digest\":",
+      values.encode_string(basis.profile.content_digest),
+      ",\"identity\":",
+      values.encode_string(basis.profile.identity),
+      ",\"revision\":",
+      values.encode_string(basis.profile.revision),
+      "}",
+    ])
+  let encoded =
+    string.concat([
+      "{\"entrypoints_sha256\":",
+      values.encode_string(basis.entrypoints_sha256),
+      ",\"graph_sha256\":",
+      values.encode_string(basis.graph_sha256),
+      ",\"library_identity\":",
+      values.encode_string(basis.library_identity),
+      ",\"library_revision\":",
+      values.encode_string(basis.library_revision),
+      ",\"metadata_sha256\":",
+      values.encode_string(basis.metadata_sha256),
+      ",\"observations_sha256\":",
+      encode_optional_string(basis.observations_sha256),
+      ",\"problem_sha256\":",
+      encode_optional_string(basis.problem_sha256),
+      ",\"profile\":",
+      profile,
+      ",\"provenance_sha256\":",
+      values.encode_string(basis.provenance_sha256),
+      ",\"signature_schema\":",
+      values.encode_string(basis.signature_schema),
+      "}",
+    ])
+  native.sha256_utf8(encoded)
+}
+
+fn materialization_digests(
+  basis: GenerationRequirement,
+  scope_digest: String,
+) -> quotient_digest.ProjectionDigests {
+  let scoped = fn(digest) {
+    quotient_digest.ProjectionDigest(
+      digest,
+      quotient_digest.CrossLanguage("sha256"),
+    )
+  }
+  dict.from_list([
+    #("basis", scoped(canonical_basis_digest(basis))),
+    #("graph", scoped(basis.graph_sha256)),
+    #("materialized_scope", scoped(scope_digest)),
+  ])
+}
+
+fn materialization_rule(
+  _source: quotient_source.SourceRef(String, String),
+  _coordinate: MaterializationRequirement,
+  _observations: Nil,
+  evidence: MaterializationScopeEvidence,
+) -> quotient_digest.ProjectionDigests {
+  materialization_digests(
+    evidence.admitted_basis,
+    materialized_scope_digest(evidence.manifest),
+  )
+}
+
+fn materialization_table() -> Result(
+  quotient_rule_table.RuleTable(
+    String,
+    String,
+    MaterializationRequirement,
+    Nil,
+    MaterializationScopeEvidence,
+  ),
+  quotient_rule_table.DuplicateRule,
+) {
+  quotient_rule_table.new([
+    #(materialization_rule_revision, materialization_rule),
+  ])
+}
+
+pub fn admit_materialization_requirement(
+  checked_generation: CheckedGeneration,
+  held: MaterializationRequirement,
+  manifest: MaterializationManifest,
+  expected: MaterializationRequirement,
+) -> Result(CheckedMaterializationScope, MaterializationRequirementMismatch) {
+  let assert Ok(table) = materialization_table()
+  let admitted_basis = generation_requirement(checked_generation)
+  let canonical_manifest = canonical_materialization_manifest(manifest)
+  let certificate =
+    quotient_certificate.Certificate(
+      rule_revision: materialization_rule_revision,
+      source: quotient_source.SourceRef(
+        held.basis.library_identity,
+        held.basis.library_revision,
+      ),
+      coordinate: held,
+      digests: materialization_digests(
+        held.basis,
+        held.materialized_scope_digest,
+      ),
+      residuals: quotient_certificate.residual_set([]),
+      observations: Nil,
+      evidence: MaterializationScopeEvidence(admitted_basis, canonical_manifest),
+    )
+  let expectation =
+    quotient_certificate.Expected(
+      rule_revision: materialization_rule_revision,
+      source: quotient_source.SourceRef(
+        expected.basis.library_identity,
+        expected.basis.library_revision,
+      ),
+      coordinate: expected,
+      observations: Nil,
+      residuals: quotient_certificate.residual_set([]),
+    )
+  quotient.admit(
+    table,
+    certificate,
+    expectation,
+    materialization_operation,
+    fn(identity) { identity },
+    fn(revision) { revision },
+  )
+  |> result.map(fn(admitted) {
+    CheckedMaterializationScope(expected, canonical_manifest, admitted)
+  })
+  |> result.map_error(fn(mismatch) {
+    MaterializationRequirementMismatch(held, expected, mismatch)
+  })
 }
 
 pub fn derivation_decoder(
@@ -3967,6 +4304,12 @@ pub fn start_generation(
         state,
       ))
   }
+}
+
+pub fn checked_outcome_causes(
+  checked: CheckedGeneration,
+) -> List(#(composition_plan.FunctionRef, List(OutcomeContract))) {
+  checked.outcome_causes
 }
 
 pub fn checked_outcomes(

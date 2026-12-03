@@ -381,3 +381,217 @@ def test_sealed_leaf_text_wrapper_validates_profile_format(text, accepted):
             context.decode("sealed", data)
         assert path_steps_json(caught.value.value_path) == list(("label",))
         assert caught.value.condition == format_condition("wrapper-format")
+
+
+
+def test_compressed_graph_rfc1951_rfc1952_vectors_and_failures() -> None:
+    import gzip
+    import zlib
+    import necoherence.generated_runtime as gr
+    from necoherence.type_signatures import ExpectedSignatureBasis
+
+    payload = b"AB" * 200 + b"0123456789!@#$%^&*()"
+    standard_gz = gzip.compress(payload, mtime=0)
+    assert gr.gunzip_single_member(standard_gz) == payload
+    assert gr.gunzip_single_member(standard_gz, len(payload)) == payload
+    with pytest.raises(gr.CompressedSizeLimitExceeded) as limit_err:
+        gr.gunzip_single_member(standard_gz, len(payload) - 1)
+    assert limit_err.value.limit == len(payload) - 1
+    assert limit_err.value.observed == len(payload)
+
+    header = bytearray([0x1F, 0x8B, 8, 0x02 | 0x04 | 0x08 | 0x10, 0, 0, 0, 0, 0, 255])
+    header.extend((2).to_bytes(2, "little") + b"EX")
+    header.extend(b"test.json\x00comment\x00")
+    hcrc = zlib.crc32(header) & 0xFFFF
+    header.extend(hcrc.to_bytes(2, "little"))
+    comp = zlib.compressobj(level=0, wbits=-15)
+    body = comp.compress(payload) + comp.flush()
+    trailer = (zlib.crc32(payload) & 0xFFFFFFFF).to_bytes(4, "little") + (len(payload) & 0xFFFFFFFF).to_bytes(4, "little")
+    with_headers = bytes(header) + body + trailer
+    assert gr.gunzip_single_member(with_headers) == payload
+
+    bad_hcrc = bytearray(with_headers)
+    bad_hcrc[len(header) - 1] ^= 0xFF
+    with pytest.raises(gr.CompressedDecompressionFailure):
+        gr.gunzip_single_member(bytes(bad_hcrc))
+
+    bad_cm = bytearray(standard_gz)
+    bad_cm[2] = 7
+    with pytest.raises(gr.CompressedDecompressionFailure):
+        gr.gunzip_single_member(bytes(bad_cm))
+
+    bad_flg = bytearray(standard_gz)
+    bad_flg[3] = 0x20
+    with pytest.raises(gr.CompressedDecompressionFailure):
+        gr.gunzip_single_member(bytes(bad_flg))
+
+    with pytest.raises(gr.CompressedDecompressionFailure):
+        gr.gunzip_single_member(standard_gz + b"\x00")
+
+    with pytest.raises(gr.CompressedDecompressionFailure):
+        gr.gunzip_single_member(standard_gz + standard_gz)
+
+    bad_btype = bytes([0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 255, 0x07]) + (0).to_bytes(8, "little")
+    with pytest.raises(gr.CompressedDecompressionFailure):
+        gr.gunzip_single_member(bad_btype)
+
+    expected = ExpectedSignatureBasis(
+        {
+            "signature_schema": "ncoh-type-signatures@1",
+            "library_identity": "x",
+            "library_revision": "1",
+            "profile": {"identity": "p", "revision": "1", "content_digest": "a" * 64},
+            "graph_sha256": "b" * 64,
+            "provenance_sha256": "c" * 64,
+            "metadata_sha256": "d" * 64,
+            "problem_sha256": None,
+            "observations_sha256": None,
+            "entrypoints_sha256": "e" * 64,
+        },
+        None,
+    )
+    bad_utf8_gz = gzip.compress(b"\xff\xfe\xfd", mtime=0)
+    sha = gr.compressed_graph_sha256(bad_utf8_gz)
+    with pytest.raises(gr.CompressedAssetDigestMismatch):
+        gr.admit_compressed_signature_generation(expected, "0" * 64, bad_utf8_gz)
+    with pytest.raises(gr.CompressedInvalidUtf8):
+        gr.admit_compressed_signature_generation(expected, sha, bad_utf8_gz)
+    bad_json_gz = gzip.compress(b"{not-json", mtime=0)
+    with pytest.raises(gr.CompressedGenerationFailure):
+        gr.admit_compressed_signature_generation(expected, gr.compressed_graph_sha256(bad_json_gz), bad_json_gz)
+
+    assert gr.python_field_attributes(
+        ["self", "outcome_id", "extras", "__class__", "from", "0a", "a-b", "a_b"]
+    ) == (
+        ("self", "self_"),
+        ("outcome_id", "outcome_id_"),
+        ("extras", "extras_"),
+        ("__class__", "field___class__"),
+        ("from", "from_"),
+        ("0a", "field_0a"),
+        ("a-b", "a_b"),
+        ("a_b", "a_b_2"),
+    )
+
+
+def test_generated_runtime_raw_body_codecs_and_entrypoint_filtering() -> None:
+    import necoherence.generated_runtime as gr
+    from necoherence.type_signatures import (
+        ExpectedSignatureBasis,
+        MaterializationManifest,
+        admit_signature_generation,
+        signature_basis,
+    )
+
+    sig_lib = library()
+    source = {"repository": "repo", "revision": "rev", "path": "types.json", "content_digest": "b" * 64}
+    sig_lib["sources"].append(source)
+    sig_lib["nodes"].append(
+        {"id": "raw_payload", "shape": {"tag": "RawBody", "fields": {"encoding": "application/octet-stream"}}}
+    )
+    sig_lib["definitions"].append({"id": "def_raw", "wire_identity": "def_raw", "shape": variant("Value", "raw_payload")})
+    sig_lib["definitions"].append(
+        {
+            "id": "def_op",
+            "wire_identity": "def_op",
+            "shape": variant(
+                "Operation",
+                {
+                    "effect": variant("DataOnly"),
+                    "inputs": [],
+                    "outcomes": [
+                        {
+                            "id": "ok",
+                            "form": variant("Success"),
+                            "cause": variant("ValueContract", fields={"origin": {"source": source, "locator": []}}),
+                            "value_ports": [],
+                            "produced_resources": [],
+                        }
+                    ],
+                },
+            ),
+        }
+    )
+    entrypoints = [
+        {"identity": "ep_raw_keep", "definition": "def_raw"},
+        {"identity": "ep_raw_drop", "definition": "def_raw"},
+        {"identity": "ep_op_keep", "definition": "def_op"},
+        {"identity": "ep_op_drop", "definition": "def_op"},
+    ]
+    basis = signature_basis(sig_lib, entrypoints)
+    doc = {
+        "schema": "ncoh-checked-generation@5",
+        "basis": basis,
+        "signatures": sig_lib,
+        "composition": None,
+        "entrypoints": entrypoints,
+    }
+    checked = admit_signature_generation(ExpectedSignatureBasis(basis, None), doc)
+    manifest = MaterializationManifest(
+        types=("raw_payload",),
+        public_types=("raw_payload",),
+        definitions=("def_raw", "def_op"),
+        entrypoints=("ep_raw_keep", "ep_op_keep"),
+    )
+    rt = gr.GeneratedRuntime(checked, manifest, "0" * 64, {"raw_payload": "RawPayload"})
+    decoded = rt.decode("raw_payload", {"bytes": "aGVsbG8="})
+    assert decoded == b"hello"
+    assert rt.encode("raw_payload", b"hello") == {"bytes": "aGVsbG8="}
+    assert set(rt.CODECS.keys()) == set(rt.codecs.keys()) == {"raw_payload"}
+    assert set(rt.entrypoints.keys()) == {"ep_raw_keep", "ep_op_keep"}
+    assert set(rt.entrypoint_shapes.keys()) == {"ep_op_keep"}
+    arg_name, out_name = rt.entrypoint_shapes["ep_op_keep"]
+    assert arg_name.startswith("D_def_op_") and arg_name.endswith("Input")
+    assert out_name.startswith("D_def_op_") and out_name.endswith("Outcome")
+
+
+def test_generated_runtime_sealed_wrapper_and_refinement_roundtrip() -> None:
+    import necoherence.generated_runtime as gr
+    from necoherence.type_signatures import (
+        ExpectedSignatureBasis,
+        MaterializationManifest,
+        admit_signature_generation,
+        signature_basis,
+    )
+
+    from v4_samples import integer_spec
+    sig_lib = library()
+    sig_lib["profile"]["tag"]["sealed"][0]["fields"] = [
+        {"key": "label", "required": True, "leaf": variant("String", string_spec(wrapper="text"))},
+        {"key": "size", "required": True, "leaf": variant("Integer", integer_spec())},
+    ]
+    sig_lib["nodes"].append(
+        {
+            "id": "sealed_wrapped",
+            "shape": variant("Sealed", fields={"tag": "sealed", "refinements": []}),
+        }
+    )
+    sig_lib["definitions"].append(
+        {"id": "def_sealed", "wire_identity": "def_sealed", "shape": variant("Value", "sealed_wrapped")}
+    )
+    entrypoints = [{"identity": "ep_sealed", "definition": "def_sealed"}]
+    basis = signature_basis(sig_lib, entrypoints)
+    doc = {
+        "schema": "ncoh-checked-generation@5",
+        "basis": basis,
+        "signatures": sig_lib,
+        "composition": None,
+        "entrypoints": entrypoints,
+    }
+    checked = admit_signature_generation(ExpectedSignatureBasis(basis, None), doc)
+    manifest = MaterializationManifest(
+        types=("sealed_wrapped",),
+        public_types=("sealed_wrapped",),
+        definitions=("def_sealed",),
+        entrypoints=("ep_sealed",),
+    )
+    rt = gr.GeneratedRuntime(checked, manifest, "0" * 64, {"sealed_wrapped": "SealedWrapped"})
+    decoded = rt.decode("sealed_wrapped", {"kind": "sealed", "label": {"text": "cid123"}, "size": 10})
+    assert decoded.label == "cid123"
+    assert decoded.size == 10
+    constructed = rt.record("sealed_wrapped", label="cid123", size=10)
+    assert rt.encode("sealed_wrapped", constructed) == {
+        "kind": "sealed",
+        "label": {"text": "cid123"},
+        "size": 10,
+    }

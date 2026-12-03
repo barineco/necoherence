@@ -5,7 +5,7 @@ use necoherence::semantic_types::{BranchSelector, EffectPoint, MemberTest};
 use necoherence::signature_admission::CheckedSignatureGeneration;
 use necoherence::type_signatures::{
     CheckedLibrary, OperationContract, OutcomeCause, Shape, SignatureDefinitionShape,
-    SignatureExtraMembers, SignatureGenerationInput, SignaturePort, TypeSignatureLibrary,
+    SignatureGenerationInput, SignaturePort, TypeSignatureLibrary,
 };
 
 #[derive(Debug)]
@@ -25,6 +25,11 @@ pub enum RenderFailure {
         first: String,
         second: String,
     },
+    InvalidDemand {
+        kind: crate::materialization::DemandFailureKind,
+        id: String,
+    },
+    InvalidAssetName,
 }
 impl std::fmt::Display for RenderFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -187,7 +192,6 @@ mod java;
 mod python;
 mod typescript;
 
-/// 生成するコードの先頭に置く、著作権、ライセンス、生成元の表示の行。`comment` は対象言語の行コメントの記号である。
 pub(crate) fn generated_header_lines(comment: &str) -> [String; 3] {
     [
         format!("{comment} SPDX\u{2d}FileCopyrightText: 2026 barineco"),
@@ -218,11 +222,30 @@ pub enum Target {
     Gleam,
 }
 
-pub fn render_signature_exchange_for(
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderOptions {
+    pub demand: Option<crate::materialization::MaterializationDemand>,
+    pub graph_asset_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedArtifacts {
+    pub primary_source: String,
+    pub type_stub: Option<String>,
+    pub compressed_graph: Vec<u8>,
+    pub compressed_graph_sha256: String,
+    pub graph_asset_name: String,
+}
+
+pub fn render_signature_exchange(
     target: &Target,
     expected: &necoherence::type_signatures::ExpectedSignatureBasis,
     text: &str,
-) -> Result<String, RenderFailure> {
+    options: &RenderOptions,
+) -> Result<RenderedArtifacts, RenderFailure> {
+    if options.graph_asset_name.is_empty() {
+        return Err(RenderFailure::InvalidAssetName);
+    }
     if let Target::Java(java_target) = target {
         java::validate(java_target)?;
     }
@@ -230,15 +253,82 @@ pub fn render_signature_exchange_for(
         .map_err(|failure| RenderFailure::Generation(Box::new(failure)))?;
     let checked = necoherence::signature_admission::admit_signature_generation(expected, input)
         .map_err(|failure| RenderFailure::Admission(Box::new(failure)))?;
-    match target {
-        Target::Rust => render_generation(&checked, expected),
+    let scope = crate::materialization::build_materialization_scope(
+        &checked.input().signatures,
+        &checked.input().entrypoints,
+        checked.composition().map(|comp| &comp.problem),
+        options.demand.as_ref(),
+    )?;
+    let canonical_exchange =
+        necoherence::semantic_exchange::encode_signature_generation(checked.input())
+            .map_err(|failure| RenderFailure::Generation(Box::new(failure)))?;
+    let (compressed_graph, compressed_graph_sha256) =
+        crate::compressed_asset::compress_graph_asset(&canonical_exchange);
+    let (primary_source, type_stub) = match target {
+        Target::Rust => (
+            render_generation(
+                &checked,
+                expected,
+                &scope,
+                &options.graph_asset_name,
+                &compressed_graph_sha256,
+            )?,
+            None,
+        ),
         Target::TypeScript { runtime_module } => {
-            typescript::render_generation(&checked, expected, text, runtime_module)
+            let (js_src, dts_src) = typescript::render_generation(
+                &checked,
+                expected,
+                &canonical_exchange,
+                runtime_module,
+                &scope,
+                &options.graph_asset_name,
+                &compressed_graph_sha256,
+            )?;
+            (js_src, Some(dts_src))
         }
-        Target::Python => python::render_generation(&checked, expected, text),
-        Target::Java(java_target) => java::render(&checked, expected, text, java_target),
-        Target::Gleam => gleam::render_generation(&checked, expected, text),
-    }
+        Target::Python => {
+            let (py_src, pyi_src) = python::render_generation(
+                &checked,
+                expected,
+                &canonical_exchange,
+                &scope,
+                &options.graph_asset_name,
+                &compressed_graph_sha256,
+            )?;
+            (py_src, Some(pyi_src))
+        }
+        Target::Java(java_target) => (
+            java::render(
+                &checked,
+                expected,
+                &canonical_exchange,
+                java_target,
+                &scope,
+                &options.graph_asset_name,
+                &compressed_graph_sha256,
+            )?,
+            None,
+        ),
+        Target::Gleam => (
+            gleam::render_generation(
+                &checked,
+                expected,
+                &canonical_exchange,
+                &scope,
+                &options.graph_asset_name,
+                &compressed_graph_sha256,
+            )?,
+            None,
+        ),
+    };
+    Ok(RenderedArtifacts {
+        primary_source,
+        type_stub,
+        compressed_graph,
+        compressed_graph_sha256,
+        graph_asset_name: options.graph_asset_name.clone(),
+    })
 }
 
 fn check_meaning(graph: &necoherence::semantic_types::SemanticGraph) -> Result<(), RenderFailure> {
@@ -260,17 +350,33 @@ pub fn render_library(library: &TypeSignatureLibrary) -> Result<String, RenderFa
 pub(crate) fn render_generation(
     checked: &CheckedSignatureGeneration,
     expected: &necoherence::type_signatures::ExpectedSignatureBasis,
+    scope: &crate::materialization::MaterializationScope,
+    graph_asset_name: &str,
+    graph_asset_sha256: &str,
 ) -> Result<String, RenderFailure> {
     let input = checked.input();
     let checked_library = necoherence::type_signatures::check_library(&input.signatures)
         .map_err(RenderFailure::InvalidLibrary)?;
-    let mut output = if checked.composition().is_none() {
-        render_checked(&checked_library)?
-    } else {
-        render_declarations(&checked_library)?
-    };
-    render_generation_metadata(&mut output, input, expected)?;
-    render_operations(&mut output, input);
+    if checked.composition().is_none() {
+        check_meaning(
+            &necoherence::signature_admission::check_type_signatures(checked_library.library())
+                .map_err(|failure| RenderFailure::Admission(Box::new(failure)))?,
+        )?;
+    }
+    let mut output = render_declarations_for_public_roots(
+        &checked_library,
+        scope.materialized_public_types.clone(),
+        true,
+    )?;
+    render_generation_metadata(
+        &mut output,
+        input,
+        expected,
+        scope,
+        graph_asset_name,
+        graph_asset_sha256,
+    )?;
+    render_operations(&mut output, input, scope);
     if checked.composition().is_some() {
         composition::render(&mut output, checked)?;
     }
@@ -281,19 +387,124 @@ fn render_generation_metadata(
     output: &mut String,
     input: &SignatureGenerationInput,
     expected: &necoherence::type_signatures::ExpectedSignatureBasis,
+    scope: &crate::materialization::MaterializationScope,
+    graph_asset_name: &str,
+    graph_asset_sha256: &str,
 ) -> Result<(), RenderFailure> {
-    let document = necoherence::semantic_exchange::encode_signature_generation(input)
-        .map_err(|failure| RenderFailure::Generation(Box::new(failure)))?;
     let expected_basis = necoherence::semantic_exchange::encode_expected_signature_basis(expected)
         .map_err(|failure| RenderFailure::Generation(Box::new(failure)))?;
+    let defs_lit = scope
+        .manifest
+        .definitions
+        .iter()
+        .map(|s| format!("{s:?}.to_owned()"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let entries_lit = scope
+        .manifest
+        .entrypoints
+        .iter()
+        .map(|s| format!("{s:?}.to_owned()"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let pub_types_lit = scope
+        .manifest
+        .public_types
+        .iter()
+        .map(|s| format!("{s:?}.to_owned()"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let types_lit = scope
+        .manifest
+        .types
+        .iter()
+        .map(|s| format!("{s:?}.to_owned()"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut mat_type_arms = String::new();
+    for node in &input.signatures.nodes {
+        if scope.is_type_materialized(&node.id) {
+            let type_name = name(&node.id);
+            mat_type_arms.push_str(&format!("{:?}=>Some({type_name:?}),", node.id));
+        }
+    }
+    let mut mat_def_arms = String::new();
+    let mut unmat_def_arms = String::new();
+    for def in &input.signatures.definitions {
+        let kind = match &def.shape {
+            SignatureDefinitionShape::Value(_) => "rt::DefinitionKind::Value",
+            SignatureDefinitionShape::Message(_) => "rt::DefinitionKind::Message",
+            SignatureDefinitionShape::Operation(_) => "rt::DefinitionKind::Operation",
+            SignatureDefinitionShape::Symbol(_) => "rt::DefinitionKind::Symbol",
+        };
+        if scope.is_definition_materialized(&def.id) {
+            mat_def_arms.push_str(&format!(
+                "{:?}=>rt::MaterializationLookup::Materialized(rt::MaterializedDefinition{{definition_id:{:?}.to_owned(),wire_identity:{:?}.to_owned(),kind:{kind}}}),",
+                def.id, def.id, def.wire_identity
+            ));
+        } else {
+            unmat_def_arms.push_str(&format!(
+                "{:?}=>rt::MaterializationLookup::NotMaterialized(rt::NotMaterialized{{target_ref:target_id.to_owned(),materialized_scope_digest:MATERIALIZED_SCOPE_DIGEST.to_owned()}}),",
+                def.id
+            ));
+        }
+    }
+    let basis = &input.basis;
+    let problem_lit = match &basis.problem_sha256 {
+        Some(v) => format!("Some({v:?}.to_owned())"),
+        None => "None".to_owned(),
+    };
+    let obs_lit = match &basis.observations_sha256 {
+        Some(v) => format!("Some({v:?}.to_owned())"),
+        None => "None".to_owned(),
+    };
     output.push_str(&format!(
-        "pub const SIGNATURE_GENERATION_DOCUMENT:&str={document:?};\n\
-         pub const SIGNATURE_GENERATION_BASIS:&str={expected_basis:?};\n\
-         pub fn initialize()->Result<necoherence::signature_admission::CheckedSignatureGeneration,necoherence::semantic_exchange::GenerationFailure>{{\
-         let expected=necoherence::semantic_exchange::decode_expected_signature_basis(SIGNATURE_GENERATION_BASIS)?;\
-         necoherence::semantic_exchange::signature_generation_context(&expected,SIGNATURE_GENERATION_DOCUMENT)}}\n\
+        "pub const SIGNATURE_GENERATION_BASIS:&str={expected_basis:?};\n\
+         pub const GRAPH_ASSET_FILE:&str={graph_asset_name:?};\n\
+         pub const GRAPH_ASSET_SHA256:&str={graph_asset_sha256:?};\n\
+         pub const MATERIALIZED_SCOPE_DIGEST:&str={scope_digest:?};\n\
+         pub fn materialization_manifest()->rt::MaterializationManifest{{rt::MaterializationManifest{{definitions:vec![{defs_lit}],entrypoints:vec![{entries_lit}],public_types:vec![{pub_types_lit}],types:vec![{types_lit}]}}}}\n\
+         pub fn materialization_requirement()->rt::MaterializationRequirement{{\
+         rt::MaterializationRequirement{{basis:necoherence::type_signatures::SignatureGenerationBasis{{\
+         signature_schema:{sig_schema:?}.to_owned(),library_identity:{lib_id:?}.to_owned(),library_revision:{lib_rev:?}.to_owned(),\
+         profile:necoherence::semantic_types::ProfileRef{{identity:{prof_id:?}.to_owned(),revision:{prof_rev:?}.to_owned(),content_digest:{prof_dig:?}.to_owned()}},\
+         graph_sha256:{graph_sha:?}.to_owned(),provenance_sha256:{prov_sha:?}.to_owned(),metadata_sha256:{meta_sha:?}.to_owned(),\
+         problem_sha256:{problem_lit},observations_sha256:{obs_lit},entrypoints_sha256:{entry_sha:?}.to_owned()}},materialized_scope_digest:MATERIALIZED_SCOPE_DIGEST.to_owned()}}}}\n\
+         pub fn initialize_from_bytes(compressed_bytes:&[u8])->Result<necoherence::signature_admission::CheckedSignatureGeneration,rt::CompressedGraphFailure>{{\
+         initialize_from_bytes_with_limit(compressed_bytes,rt::DEFAULT_MAX_DECOMPRESSED_BYTES)}}\n\
+         pub fn initialize_from_bytes_with_limit(compressed_bytes:&[u8],max_bytes:usize)->Result<necoherence::signature_admission::CheckedSignatureGeneration,rt::CompressedGraphFailure>{{\
+         let expected=necoherence::semantic_exchange::decode_expected_signature_basis(SIGNATURE_GENERATION_BASIS).map_err(rt::CompressedGraphFailure::Generation)?;\
+         rt::admit_compressed_signature_generation_with_limit(&expected,GRAPH_ASSET_SHA256,compressed_bytes,max_bytes)}}\n\
+         pub fn initialize(checked:&necoherence::signature_admission::CheckedSignatureGeneration)->Result<Context<'_>,rt::GenerationBasisMismatch>{{\
+         let required=materialization_requirement().basis;\
+         if checked.input().basis!=required{{return Err(rt::GenerationBasisMismatch{{held:checked.input().basis.clone(),required}});}}\
+         Ok(Context::from_graph(checked.graph()))}}\n\
+         pub fn initialize_with_requirement(checked:&necoherence::signature_admission::CheckedSignatureGeneration,expected:&rt::MaterializationRequirement)->Result<rt::CheckedMaterializationScope,rt::MaterializationAdmissionFailure>{{\
+         let held=materialization_requirement();\
+         rt::admit_materialization_requirement(checked,&held,materialization_manifest(),expected)}}\n\
+         pub fn lookup_type(cx:&Context<'_>,target_id:&str)->rt::MaterializationLookup<rt::MaterializedType>{{\
+         let materialized_name:Option<&str>=match target_id{{{mat_type_arms}_=>None}};\
+         let found=cx.type_ref(target_id);\
+         match (found,materialized_name){{\
+         (Some(reference),Some(rust_type))=>rt::MaterializationLookup::Materialized(rt::MaterializedType{{type_id:target_id.to_owned(),rust_type:rust_type.to_owned(),type_ref:reference.clone()}}),\
+         (Some(_),None)=>rt::MaterializationLookup::NotMaterialized(rt::NotMaterialized{{target_ref:target_id.to_owned(),materialized_scope_digest:MATERIALIZED_SCOPE_DIGEST.to_owned()}}),\
+         (None,_)=>rt::MaterializationLookup::UnknownTarget(rt::UnknownTarget{{target_ref:target_id.to_owned()}})\
+         }}}}\n\
+         pub fn lookup_definition(target_id:&str)->rt::MaterializationLookup<rt::MaterializedDefinition>{{\
+         match target_id{{{mat_def_arms}{unmat_def_arms}_=>rt::MaterializationLookup::UnknownTarget(rt::UnknownTarget{{target_ref:target_id.to_owned()}})}}}}\n\
          pub fn graph(context:&necoherence::signature_admission::CheckedSignatureGeneration)->&necoherence::semantic_types::SemanticGraph{{context.graph()}}\n\
-         pub fn annotations(context:&necoherence::signature_admission::CheckedSignatureGeneration)->&[necoherence::type_signatures::Annotation]{{&context.input().signatures.annotations}}\n"
+         pub fn annotations(context:&necoherence::signature_admission::CheckedSignatureGeneration)->&[necoherence::type_signatures::Annotation]{{&context.input().signatures.annotations}}\n",
+        scope_digest = scope.scope_digest,
+        sig_schema = basis.signature_schema,
+        lib_id = basis.library_identity,
+        lib_rev = basis.library_revision,
+        prof_id = basis.profile.identity,
+        prof_rev = basis.profile.revision,
+        prof_dig = basis.profile.content_digest,
+        graph_sha = basis.graph_sha256,
+        prov_sha = basis.provenance_sha256,
+        meta_sha = basis.metadata_sha256,
+        entry_sha = basis.entrypoints_sha256,
     ));
     Ok(())
 }
@@ -336,9 +547,16 @@ fn operation_completion_predicate(operation: &OperationContract) -> String {
         .collect::<Vec<_>>()
         .join("||")
 }
-fn render_operations(output: &mut String, input: &SignatureGenerationInput) {
+fn render_operations(
+    output: &mut String,
+    input: &SignatureGenerationInput,
+    scope: &crate::materialization::MaterializationScope,
+) {
     output.push_str("pub mod signature_operations {\nuse super::*;\n");
     for definition in &input.signatures.definitions {
+        if !scope.is_definition_materialized(&definition.id) {
+            continue;
+        }
         let SignatureDefinitionShape::Operation(operation) = &definition.shape else {
             continue;
         };
@@ -384,69 +602,130 @@ fn render_operations(output: &mut String, input: &SignatureGenerationInput) {
 }
 
 pub fn render_checked(checked: &CheckedLibrary) -> Result<String, RenderFailure> {
+    render_checked_with_composition(checked, &[])
+}
+
+fn render_checked_with_composition(
+    checked: &CheckedLibrary,
+    composition_ids: &[String],
+) -> Result<String, RenderFailure> {
     check_meaning(
         &necoherence::signature_admission::check_type_signatures(checked.library())
             .map_err(|failure| RenderFailure::Admission(Box::new(failure)))?,
     )?;
-    render_declarations(checked)
+    render_declarations(checked, composition_ids)
 }
 
-fn render_declarations(checked: &CheckedLibrary) -> Result<String, RenderFailure> {
-    let mut output = generated_header("//");
+fn render_rust_skeleton_helpers(output: &mut String) {
     output.push_str(
+        "#[allow(dead_code)] fn _skel_read_unit(value:rt::JsonValue)->Result<(),rt::RuntimeFailure>{match value{rt::JsonValue::Null=>Ok(()),_=>Err(rt::representation(\"unit\"))}}
+#[allow(dead_code)] fn _skel_read_bool(value:rt::JsonValue)->Result<bool,rt::RuntimeFailure>{match value{rt::JsonValue::Bool(v)=>Ok(v),_=>Err(rt::representation(\"boolean\"))}}
+#[allow(dead_code)] fn _skel_write_int(cx:&Context<'_>,index:usize,domain:Option<&str>,value:&rt::BigInt)->Result<rt::JsonValue,rt::RuntimeFailure>{let raw=rt::integer_encode(cx.profile,domain,value)?;cx.validate(index,&raw)?;Ok(raw)}
+#[allow(dead_code)] fn _skel_read_int(cx:&Context<'_>,domain:Option<&str>,value:rt::JsonValue)->Result<rt::BigInt,rt::RuntimeFailure>{rt::integer_decode(cx.profile,domain,value)}
+#[allow(dead_code)] fn _skel_read_dec(mut value:rt::JsonValue)->Result<String,rt::RuntimeFailure>{match value{rt::JsonValue::Dec(ref mut v)=>Ok(std::mem::take(v)),_=>Err(rt::representation(\"decimal\"))}}
+#[allow(dead_code)] fn _skel_write_str(cx:&Context<'_>,wrapper:Option<&str>,value:&str)->Result<rt::JsonValue,rt::RuntimeFailure>{match wrapper{Some(name)=>rt::wrap_encode(cx.profile,name,value.to_owned()),None=>Ok(rt::JsonValue::Str(value.to_owned()))}}
+#[allow(dead_code)] fn _skel_read_str(cx:&Context<'_>,wrapper:Option<&str>,mut value:rt::JsonValue)->Result<String,rt::RuntimeFailure>{match wrapper{Some(name)=>rt::wrap_decode(cx.profile,name,value),None=>match value{rt::JsonValue::Str(ref mut v)=>Ok(std::mem::take(v)),_=>Err(rt::representation(\"string\"))}}}
+#[allow(dead_code)] fn _skel_read_array(mut value:rt::JsonValue)->Result<Vec<rt::JsonValue>,rt::RuntimeFailure>{match value{rt::JsonValue::Arr(ref mut v)=>Ok(std::mem::take(v)),_=>Err(rt::representation(\"array\"))}}
+#[allow(dead_code)] fn _skel_write_product(fields:&[(&str,Option<&rt::JsonValue>)],extras:Option<&[(String,rt::JsonValue)]>)->Result<rt::JsonValue,rt::RuntimeFailure>{let mut members=Vec::new();if let Some(extra)=extras{members.extend(extra.iter().cloned());}for (key,slot) in fields{if let Some(val)=slot{members.push(((*key).into(),(*val).clone()));}}Ok(rt::JsonValue::Obj(members))}
+#[allow(dead_code)] fn _skel_read_product(value:rt::JsonValue,keys:&[&str],allow_extras:bool,tag_key:Option<&str>)->Result<(Vec<Option<rt::JsonValue>>,Vec<(String,rt::JsonValue)>),rt::RuntimeFailure>{let mut members=rt::object(value)?;let mut slots=Vec::with_capacity(keys.len());for key in keys{let found=match members.iter().position(|member|member.0==*key){Some(pos)=>Some(members.remove(pos).1),None=>None};slots.push(found);}if !allow_extras{if let Some(tag)=tag_key{if !keys.contains(&tag){members.retain(|member|member.0!=tag);}}if !members.is_empty(){return Err(rt::representation(\"unexpected member\"));}}Ok((slots,members))}
+#[allow(dead_code)] fn _skel_write_tagged(cx:&Context<'_>,tag:&str,value:rt::JsonValue)->Result<rt::JsonValue,rt::RuntimeFailure>{rt::with_member(&cx.profile.tag.as_ref().ok_or_else(||rt::representation(\"tag model\"))?.key,tag,value)}
+#[allow(dead_code)] fn _skel_select_branch(cx:&Context<'_>,branches:&[(necoherence::semantic_types::BranchSelector,&str)],value:&rt::JsonValue)->Result<usize,rt::RuntimeFailure>{for (pos,(selector,wire_tag)) in branches.iter().enumerate(){if rt::branch_selector_matches(cx.prepared().metadata(),selector,wire_tag,value){return Ok(pos);}}Err(rt::representation(\"union branch\"))}
+",
+    );
+}
+
+fn render_declarations(
+    checked: &CheckedLibrary,
+    composition_ids: &[String],
+) -> Result<String, RenderFailure> {
+    let table = crate::skeleton::build_skeleton_table(checked.library(), composition_ids)?;
+    render_declarations_with_table(checked, &table, false)
+}
+
+fn render_declarations_for_public_roots(
+    checked: &CheckedLibrary,
+    public_nodes: std::collections::BTreeSet<String>,
+    exchange_mode: bool,
+) -> Result<String, RenderFailure> {
+    let table =
+        crate::skeleton::build_skeleton_table_for_public_roots(checked.library(), public_nodes)?;
+    render_declarations_with_table(checked, &table, exchange_mode)
+}
+
+fn render_declarations_with_table(
+    checked: &CheckedLibrary,
+    table: &crate::skeleton::SkeletonTable,
+    exchange_mode: bool,
+) -> Result<String, RenderFailure> {
+    let mut output = generated_header("//");
+    let context_ctors = if exchange_mode {
+        "fn from_graph(graph:&'a SemanticGraph)->Self{"
+    } else {
+        "pub fn new(generation:&'a necoherence::signature_admission::CheckedSignatureGeneration)->Self{Self::from_graph(generation.graph())}\
+         pub fn from_graph(graph:&'a SemanticGraph)->Self{"
+    };
+    output.push_str(&format!(
         "use necoherence::semantic_codegen_runtime as rt;\n\
-         use necoherence::semantic_types::{SemanticGraph,VersionedSemanticProfile,ValueDecision};\n\
+         use necoherence::semantic_types::{{SemanticGraph,VersionedSemanticProfile,ValueDecision}};\n\
          pub struct Checked(rt::JsonValue);\n\
-         impl Checked{fn into_value(self)->rt::JsonValue{self.0}}\n\
-         pub struct Context<'a>{profile:&'a VersionedSemanticProfile,graph:&'a SemanticGraph,validator:necoherence::semantic_validation::PreparedValidator<'a>,references:Vec<Option<&'a necoherence::semantic_types::TypeRef>>}\n\
-         impl<'a> Context<'a>{\
-           pub fn new(generation:&'a necoherence::signature_admission::CheckedSignatureGeneration)->Self{Self::from_graph(generation.graph())}\
-           pub fn from_graph(graph:&'a SemanticGraph)->Self{\
+         impl Checked{{fn into_value(self)->rt::JsonValue{{self.0}}}}\n\
+         pub struct Context<'a>{{profile:&'a VersionedSemanticProfile,validator:necoherence::semantic_validation::PreparedValidator<'a>,references:Vec<Option<&'a necoherence::semantic_types::TypeRef>>,by_id:std::collections::HashMap<&'a str,&'a necoherence::semantic_types::TypeRef>}}\n\
+         impl<'a> Context<'a>{{\
+           {context_ctors}\
              let mut by_id=std::collections::HashMap::with_capacity(graph.nodes.len());\
-             for node in &graph.nodes{by_id.entry(node.reference.definition_name.as_ref()).or_insert(&node.reference);}\
+             for node in &graph.nodes{{by_id.entry(node.reference.definition_name.as_ref()).or_insert(&node.reference);}}\
              let references=TYPE_IDS.iter().map(|id|by_id.get(id).copied()).collect();\
              let validator=necoherence::semantic_validation::PreparedValidator::new(graph,necoherence::semantic_validation::FormatWorkspace::empty());\
-             Self{profile:graph.profile(),graph,validator,references}\
-           }\
-           fn prepared(&self)->&necoherence::semantic_validation::PreparedValidator<'a>{&self.validator}\
-           fn decide(&self,reference:&necoherence::semantic_types::TypeRef,value:&rt::JsonValue)->Result<(),rt::RuntimeFailure>{\
+             Self{{profile:graph.profile(),validator,references,by_id}}\
+           }}\
+           fn prepared(&self)->&necoherence::semantic_validation::PreparedValidator<'a>{{&self.validator}}\
+           pub fn type_ref(&self,target_id:&str)->Option<&'a necoherence::semantic_types::TypeRef>{{self.by_id.get(target_id).copied()}}\
+           pub fn validate_value(&self,target_id:&str,value:&rt::JsonValue)->Result<(),rt::RuntimeFailure>{{let reference=self.type_ref(target_id).ok_or_else(||rt::representation(\"unknown target type\"))?;self.decide(reference,value)}}\
+           fn decide(&self,reference:&necoherence::semantic_types::TypeRef,value:&rt::JsonValue)->Result<(),rt::RuntimeFailure>{{\
              let decision=self.prepared().with_empty_workspace().accepts_value(reference,value);\
-             match decision{ValueDecision::Accepted=>Ok(()),ValueDecision::Rejected(failure)=>Err(rt::RuntimeFailure::Validation(necoherence::semantic_validation::ValidationFailure::Value(failure))),ValueDecision::Unresolved(obligations)=>Err(rt::RuntimeFailure::Validation(necoherence::semantic_validation::ValidationFailure::Unresolved(obligations)))}\
-           }\
-           fn validate(&self,index:usize,value:&rt::JsonValue)->Result<(),rt::RuntimeFailure>{\
+             match decision{{ValueDecision::Accepted=>Ok(()),ValueDecision::Rejected(failure)=>Err(rt::RuntimeFailure::Validation(necoherence::semantic_validation::ValidationFailure::Value(failure))),ValueDecision::Unresolved(obligations)=>Err(rt::RuntimeFailure::Validation(necoherence::semantic_validation::ValidationFailure::Unresolved(obligations)))}}\
+           }}\
+           fn validate(&self,index:usize,value:&rt::JsonValue)->Result<(),rt::RuntimeFailure>{{\
              let reference=self.references.get(index).copied().flatten().ok_or_else(||rt::representation(\"generated type reference\"))?;\
              self.decide(reference,value)\
-           }\
-           fn check<T:WireValue>(&self,reference:&necoherence::semantic_types::TypeRef,value:rt::JsonValue)->Result<Checked,rt::RuntimeFailure>{self.decide(reference,&value)?;self.own::<T>(reference,&value)?;Ok(Checked(value))}\
-           fn own<T:WireValue>(&self,reference:&necoherence::semantic_types::TypeRef,value:&rt::JsonValue)->Result<(),rt::RuntimeFailure>{match T::read_index(){Some(index) if self.references.get(index).copied().flatten()!=Some(reference)=>self.validate(index,value),_=>Ok(())}}\
-           fn checked_for<T:WireValue>(&self,value:rt::JsonValue)->Result<Checked,rt::RuntimeFailure>{if let Some(index)=T::read_index(){self.validate(index,&value)?;}Ok(Checked(value))}\
-         }\n\
-         pub trait WireValue: Sized {\
+           }}\
+           fn check<T:WireValue>(&self,reference:&necoherence::semantic_types::TypeRef,value:rt::JsonValue)->Result<Checked,rt::RuntimeFailure>{{self.decide(reference,&value)?;self.own::<T>(reference,&value)?;Ok(Checked(value))}}\
+           fn own<T:WireValue>(&self,reference:&necoherence::semantic_types::TypeRef,value:&rt::JsonValue)->Result<(),rt::RuntimeFailure>{{match T::read_index(){{Some(index) if self.references.get(index).copied().flatten()!=Some(reference)=>self.validate(index,value),_=>Ok(())}}}}\
+           fn checked_for<T:WireValue>(&self,value:rt::JsonValue)->Result<Checked,rt::RuntimeFailure>{{if let Some(index)=T::read_index(){{self.validate(index,&value)?;}}Ok(Checked(value))}}\
+         }}\n\
+         pub trait WireValue: Sized {{\
          fn write_wire(&self,cx:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>;\
          fn read_wire(cx:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>;\
-         fn read_index()->Option<usize>{None}\
-         }\n\
-         pub struct DefaultDecoded<T>{typed_value:T,defaulted:necoherence::semantic_validation::DefaultedValue}\n\
-         impl<T> DefaultDecoded<T>{\
-           pub fn value(&self)->&T{&self.typed_value}\
-           pub fn into_value(self)->T{self.typed_value}\
-           pub fn applications(&self)->&[necoherence::semantic_validation::DefaultApplication]{self.defaulted.applications()}\
-           pub fn write_wire(&self)->&rt::JsonValue{self.defaulted.value()}\
-           pub fn encode(&self)->Result<String,rt::RuntimeFailure>{rt::encode_json(self.defaulted.value())}\
-         }\n\
-         pub fn decode<T:WireValue>(cx:&Context<'_>,reference:&necoherence::semantic_types::TypeRef,wire_text:&str)->Result<T,rt::RuntimeFailure>{\
+         fn read_index()->Option<usize>{{None}}\
+         }}\n\
+         pub struct DefaultDecoded<T>{{typed_value:T,defaulted:necoherence::semantic_validation::DefaultedValue}}\n\
+         impl<T> DefaultDecoded<T>{{\
+           pub fn value(&self)->&T{{&self.typed_value}}\
+           pub fn into_value(self)->T{{self.typed_value}}\
+           pub fn applications(&self)->&[necoherence::semantic_validation::DefaultApplication]{{self.defaulted.applications()}}\
+           pub fn write_wire(&self)->&rt::JsonValue{{self.defaulted.value()}}\
+           pub fn encode(&self)->Result<String,rt::RuntimeFailure>{{rt::encode_json(self.defaulted.value())}}\
+         }}\n\
+         pub fn decode<T:WireValue>(cx:&Context<'_>,reference:&necoherence::semantic_types::TypeRef,wire_text:&str)->Result<T,rt::RuntimeFailure>{{\
            let value=rt::decode_json(wire_text)?;\
            let checked=cx.check::<T>(reference,value)?;T::read_wire(cx,checked)\
-         }\n\
-         pub fn decode_with_defaults<T:WireValue>(cx:&Context<'_>,reference:&necoherence::semantic_types::TypeRef,wire_text:&str)->Result<DefaultDecoded<T>,rt::RuntimeFailure>{\
+         }}\n\
+         pub fn decode_with_defaults<T:WireValue>(cx:&Context<'_>,reference:&necoherence::semantic_types::TypeRef,wire_text:&str)->Result<DefaultDecoded<T>,rt::RuntimeFailure>{{\
            let defaulted=necoherence::semantic_validation::decode_with_defaults(cx.prepared(),reference,wire_text).map_err(rt::RuntimeFailure::Defaults)?;\
            cx.own::<T>(reference,defaulted.value())?;\
            let typed_value=T::read_wire(cx,Checked(defaulted.value().clone()))?;\
-           Ok(DefaultDecoded{typed_value,defaulted})\
-         }\n",
-    );
+           Ok(DefaultDecoded{{typed_value,defaulted}})\
+         }}\n",
+    ));
+    render_rust_skeleton_helpers(&mut output);
+    let public_nodes: Vec<&necoherence::type_signatures::TypeNodeInput> = checked
+        .library()
+        .nodes
+        .iter()
+        .filter(|node| table.surface.is_public(&node.id))
+        .collect();
     output.push_str("const TYPE_IDS:&[&str]=&[");
-    for node in &checked.library().nodes {
+    for node in &public_nodes {
         output.push_str(&format!("{:?},", node.id));
     }
     output.push_str("];\n");
@@ -456,48 +735,73 @@ fn render_declarations(checked: &CheckedLibrary) -> Result<String, RenderFailure
         .tag
         .as_ref()
         .map(|model| model.key.as_str());
-    for (index, node) in checked.library().nodes.iter().enumerate() {
+    let node_by_id: std::collections::HashMap<&str, &necoherence::type_signatures::TypeNodeInput> =
+        checked
+            .library()
+            .nodes
+            .iter()
+            .map(|node| (node.id.as_str(), node))
+            .collect();
+    for (index, node) in public_nodes.iter().enumerate() {
         let type_name = name(&node.id);
-        match &node.shape {
-            Shape::Unknown(_) => output.push_str(&format!("#[derive(Debug,Clone,PartialEq)] pub struct {type_name}(pub rt::JsonValue); impl WireValue for {type_name} {{ fn write_wire(&self,_:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{Ok(self.0.clone())}} fn read_wire(_:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{let value=value.into_value();Ok(Self(value))}} fn read_index()->Option<usize>{{Some({index})}} }}\n")),
-            Shape::Unit => output.push_str(&format!("#[derive(Debug,Clone,PartialEq)] pub struct {type_name}; impl WireValue for {type_name} {{ fn write_wire(&self,_:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{Ok(rt::JsonValue::Null)}} fn read_wire(_:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{let value=value.into_value();match value{{rt::JsonValue::Null=>Ok(Self),_=>Err(rt::representation(\"unit\"))}}}} fn read_index()->Option<usize>{{Some({index})}} }}\n")),
-            Shape::Boolean(_) => output.push_str(&format!("#[derive(Debug,Clone,PartialEq)] pub struct {type_name}(pub bool); impl WireValue for {type_name} {{ fn write_wire(&self,_:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{Ok(rt::JsonValue::Bool(self.0))}} fn read_wire(_:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{let value=value.into_value();match value{{rt::JsonValue::Bool(value)=>Ok(Self(value)),_=>Err(rt::representation(\"boolean\"))}}}} fn read_index()->Option<usize>{{Some({index})}} }}\n")),
-            Shape::Integer(spec) => {
-                let domain = format!("{:?}", spec.domain.as_deref());
-                output.push_str(&format!("#[derive(Debug,Clone,PartialEq)] pub struct {type_name}(pub rt::BigInt); impl WireValue for {type_name} {{ fn write_wire(&self,cx:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{let value=rt::integer_encode(cx.profile,{domain},&self.0)?;cx.validate({index},&value)?;Ok(value)}} fn read_wire(cx:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{let value=value.into_value();Ok(Self(rt::integer_decode(cx.profile,{domain},value)?))}} fn read_index()->Option<usize>{{Some({index})}} }}\n"));
+        let resolved_id = table.surface.resolve_alias(&node.id);
+        if matches!(node.shape, Shape::Alias { .. })
+            && table.surface.is_public(resolved_id)
+            && resolved_id != node.id
+        {
+            output.push_str(&format!("pub type {type_name}={};\n", name(resolved_id)));
+            continue;
+        }
+        let meta = table
+            .meta(&node.id)
+            .ok_or_else(|| RenderFailure::UndefinedType(node.id.clone()))?;
+        let skeleton = table
+            .shape(meta.closed_skeleton)
+            .ok_or_else(|| RenderFailure::InvalidCheckedPlan("missing closed skeleton".into()))?;
+        let effective_node = node_by_id
+            .get(resolved_id)
+            .copied()
+            .ok_or_else(|| RenderFailure::UndefinedType(resolved_id.to_owned()))?;
+        match skeleton {
+            crate::skeleton::SkeletonShape::Unknown => output.push_str(&format!("#[derive(Debug,Clone,PartialEq)] pub struct {type_name}(pub rt::JsonValue); impl WireValue for {type_name} {{ fn write_wire(&self,_:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{Ok(self.0.clone())}} fn read_wire(_:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{Ok(Self(value.into_value()))}} fn read_index()->Option<usize>{{Some({index})}} }}\n")),
+            crate::skeleton::SkeletonShape::Unit => output.push_str(&format!("#[derive(Debug,Clone,PartialEq)] pub struct {type_name}; impl WireValue for {type_name} {{ fn write_wire(&self,_:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{Ok(rt::JsonValue::Null)}} fn read_wire(_:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{_skel_read_unit(value.into_value()).map(|()|Self)}} fn read_index()->Option<usize>{{Some({index})}} }}\n")),
+            crate::skeleton::SkeletonShape::Boolean => output.push_str(&format!("#[derive(Debug,Clone,PartialEq)] pub struct {type_name}(pub bool); impl WireValue for {type_name} {{ fn write_wire(&self,_:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{Ok(rt::JsonValue::Bool(self.0))}} fn read_wire(_:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{_skel_read_bool(value.into_value()).map(Self)}} fn read_index()->Option<usize>{{Some({index})}} }}\n")),
+            crate::skeleton::SkeletonShape::Integer { domain } => {
+                let domain_lit = format!("{:?}", domain.as_deref());
+                output.push_str(&format!("#[derive(Debug,Clone,PartialEq)] pub struct {type_name}(pub rt::BigInt); impl WireValue for {type_name} {{ fn write_wire(&self,cx:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{_skel_write_int(cx,{index},{domain_lit},&self.0)}} fn read_wire(cx:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{_skel_read_int(cx,{domain_lit},value.into_value()).map(Self)}} fn read_index()->Option<usize>{{Some({index})}} }}\n"));
             }
-            Shape::Decimal(_) => output.push_str(&format!("#[derive(Debug,Clone,PartialEq)] pub struct {type_name}(pub String); impl WireValue for {type_name} {{ fn write_wire(&self,_:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{Ok(rt::JsonValue::Dec(self.0.clone()))}} fn read_wire(_:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{let value=value.into_value();match &value{{rt::JsonValue::Dec(value)=>Ok(Self(value.clone())),_=>Err(rt::representation(\"decimal\"))}}}} fn read_index()->Option<usize>{{Some({index})}} }}\n")),
-            Shape::String(spec) => {
-                let write = spec.wrapper.as_ref().map_or(
-                    "Ok(rt::JsonValue::Str(self.0.clone()))".to_owned(),
-                    |wrapper| format!("rt::wrap_encode(cx.profile,{wrapper:?},self.0.clone())"),
-                );
-                let read = spec.wrapper.as_ref().map_or(
-                    "match &value { rt::JsonValue::Str(value)=>Ok(Self(value.clone())), _=>Err(rt::representation(\"string\")) }".to_owned(),
-                    |wrapper| format!("Ok(Self(rt::wrap_decode(cx.profile,{wrapper:?},value)?))"),
-                );
+            crate::skeleton::SkeletonShape::Decimal => output.push_str(&format!("#[derive(Debug,Clone,PartialEq)] pub struct {type_name}(pub String); impl WireValue for {type_name} {{ fn write_wire(&self,_:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{Ok(rt::JsonValue::Dec(self.0.clone()))}} fn read_wire(_:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{_skel_read_dec(value.into_value()).map(Self)}} fn read_index()->Option<usize>{{Some({index})}} }}\n")),
+            crate::skeleton::SkeletonShape::String { wrapper } => {
+                let wrapper_lit = format!("{:?}", wrapper.as_deref());
                 output.push_str(&format!("#[derive(Debug,Clone,PartialEq)] pub struct {type_name}(pub String); impl {type_name} {{ pub fn examples()->&'static[&'static str]{{&["));
-                for example in &spec.examples {
-                    output.push_str(&format!("{example:?},"));
+                if let Shape::String(spec) = &effective_node.shape {
+                    for example in &spec.examples {
+                        output.push_str(&format!("{example:?},"));
+                    }
                 }
-                output.push_str(&format!("]}} }} impl WireValue for {type_name} {{ fn write_wire(&self,cx:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{{write}}} fn read_wire(cx:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{let value=value.into_value();{read}}} fn read_index()->Option<usize>{{Some({index})}} }}\n"));
+                output.push_str(&format!("]}} }} impl WireValue for {type_name} {{ fn write_wire(&self,cx:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{_skel_write_str(cx,{wrapper_lit},&self.0)}} fn read_wire(cx:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{_skel_read_str(cx,{wrapper_lit},value.into_value()).map(Self)}} fn read_index()->Option<usize>{{Some({index})}} }}\n"));
             }
-            Shape::Bytes(_) | Shape::RawBody { .. } => output.push_str(&format!("#[derive(Debug,Clone,PartialEq)] pub struct {type_name}(pub rt::Bytes); impl WireValue for {type_name} {{ fn write_wire(&self,cx:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{rt::bytes_encode(cx.profile,&self.0)}} fn read_wire(cx:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{let value=value.into_value();Ok(Self(rt::bytes_decode(cx.profile,value)?))}} fn read_index()->Option<usize>{{Some({index})}} }}\n")),
-            Shape::Product(product) => {
-                let allow_extras = matches!(product.extras, SignatureExtraMembers::Allow { .. });
+            crate::skeleton::SkeletonShape::Bytes => output.push_str(&format!("#[derive(Debug,Clone,PartialEq)] pub struct {type_name}(pub rt::Bytes); impl WireValue for {type_name} {{ fn write_wire(&self,cx:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{rt::bytes_encode(cx.profile,&self.0)}} fn read_wire(cx:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{rt::bytes_decode(cx.profile,value.into_value()).map(Self)}} fn read_index()->Option<usize>{{Some({index})}} }}\n")),
+            crate::skeleton::SkeletonShape::Product { extras, .. } => {
+                let allow_extras = extras.is_some();
                 let mut used_fields = std::collections::HashSet::new();
                 if allow_extras {
                     used_fields.insert("extras".to_owned());
                 }
-                let field_names: Vec<String> = product
+                let field_names: Vec<String> = meta
                     .fields
                     .iter()
-                    .map(|field| {
+                    .map(|(wire_name, _)| {
                         unique_identifier(
                             &mut used_fields,
-                            product_field_name(&field.wire_name, allow_extras),
+                            product_field_name(wire_name, allow_extras),
                         )
                     })
+                    .collect();
+                let wire_keys: Vec<String> = meta
+                    .fields
+                    .iter()
+                    .map(|(wire_name, _)| format!("{wire_name:?}"))
                     .collect();
                 output.push_str(&format!(
                     "#[derive(Debug,Clone,PartialEq)] pub struct {type_name} {{"
@@ -509,49 +813,41 @@ fn render_declarations(checked: &CheckedLibrary) -> Result<String, RenderFailure
                     output.push_str("pub extras:Vec<(String,rt::JsonValue)>");
                 }
                 output.push_str("}\n");
-                output.push_str(&format!("impl WireValue for {type_name} {{ fn write_wire(&self,_:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{let mut members=vec![];"));
-                if allow_extras {
-                    output.push_str("members.extend(self.extras.clone());");
-                }
-                for (field, native) in product.fields.iter().zip(&field_names) {
-                    output.push_str(&format!(
-                        "if let Some(value)=&self.{native}{{members.push(({:?}.into(),value.clone()));}}",
-                        field.wire_name
-                    ));
-                }
-                output.push_str("Ok(rt::JsonValue::Obj(members))} fn read_wire(_cx:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{let value=value.into_value();let mut members=rt::object(value)?;");
-                for (field, native) in product.fields.iter().zip(&field_names) {
-                    output.push_str(&format!(
-                        "let {native}=match members.iter().position(|member|member.0=={:?}){{Some(index)=>Some(members.remove(index).1),None=>None}};",
-                        field.wire_name
-                    ));
-                }
-                if !allow_extras {
-                    if let Some(key) = tag_key.filter(|key| {
-                        !product.fields.iter().any(|field| field.wire_name == *key)
-                    }) {
-                        output.push_str(&format!(
-                            "members.retain(|member|member.0!={key:?});"
-                        ));
-                    }
-                    output.push_str("if !members.is_empty(){return Err(rt::representation(\"unexpected member\"));}");
-                }
-                output.push_str("Ok(Self{");
+                let pairs: Vec<String> = meta
+                    .fields
+                    .iter()
+                    .zip(&field_names)
+                    .map(|((wire_name, _), native)| format!("({wire_name:?},self.{native}.as_ref())"))
+                    .collect();
+                let extras_arg = if allow_extras {
+                    "Some(self.extras.as_slice())"
+                } else {
+                    "None"
+                };
+                let members_binding = if allow_extras { "members" } else { "_members" };
+                output.push_str(&format!(
+                    "impl WireValue for {type_name} {{ fn write_wire(&self,_:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{_skel_write_product(&[{}],{extras_arg})}} fn read_wire(_cx:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{let (slots,{members_binding})=_skel_read_product(value.into_value(),&[{}],{allow_extras},{:?})?;let mut iter=slots.into_iter();Ok(Self{{",
+                    pairs.join(","),
+                    wire_keys.join(","),
+                    tag_key
+                ));
                 for native in &field_names {
-                    output.push_str(&format!("{native},"));
+                    output.push_str(&format!("{native}:iter.next().flatten(),"));
                 }
                 if allow_extras {
                     output.push_str("extras:members,");
                 }
-                output.push_str(&format!("}})}} fn read_index()->Option<usize>{{Some({index})}} }}\n"));
+                output.push_str(&format!(
+                    "}})}} fn read_index()->Option<usize>{{Some({index})}} }}\n"
+                ));
             }
-            Shape::Array(_) => output.push_str(&format!("#[derive(Debug,Clone,PartialEq)] pub struct {type_name}(pub Vec<rt::JsonValue>); impl WireValue for {type_name} {{ fn write_wire(&self,_:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{Ok(rt::JsonValue::Arr(self.0.clone()))}} fn read_wire(_:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{let value=value.into_value();match &value{{rt::JsonValue::Arr(values)=>Ok(Self(values.clone())),_=>Err(rt::representation(\"array\"))}}}} fn read_index()->Option<usize>{{Some({index})}} }}\n")),
-            Shape::TaggedUnion(union) => {
+            crate::skeleton::SkeletonShape::Array { .. } => output.push_str(&format!("#[derive(Debug,Clone,PartialEq)] pub struct {type_name}(pub Vec<rt::JsonValue>); impl WireValue for {type_name} {{ fn write_wire(&self,_:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{Ok(rt::JsonValue::Arr(self.0.clone()))}} fn read_wire(_:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{_skel_read_array(value.into_value()).map(Self)}} fn read_index()->Option<usize>{{Some({index})}} }}\n")),
+            crate::skeleton::SkeletonShape::TaggedUnion { branches } => {
                 let mut used_variants = std::collections::HashSet::new();
-                let variant_names: Vec<String> = union
+                let variant_names: Vec<String> = meta
                     .branches
                     .iter()
-                    .map(|branch| unique_identifier(&mut used_variants, name(&branch.wire_tag)))
+                    .map(|(wire_tag, _, _)| unique_identifier(&mut used_variants, name(wire_tag)))
                     .collect();
                 output.push_str(&format!(
                     "#[derive(Debug,Clone,PartialEq)] pub enum {type_name} {{"
@@ -559,28 +855,48 @@ fn render_declarations(checked: &CheckedLibrary) -> Result<String, RenderFailure
                 for variant in &variant_names {
                     output.push_str(&format!("{variant}(rt::JsonValue),"));
                 }
-                if union.branches.is_empty() {
+                if branches.is_empty() {
                     output.push_str(&format!("}} impl WireValue for {type_name} {{ fn write_wire(&self,_cx:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{match *self{{}}}} fn read_wire(_cx:&Context<'_>,_value:Checked)->Result<Self,rt::RuntimeFailure>{{Err(rt::representation(\"union branch\"))}} fn read_index()->Option<usize>{{Some({index})}} }}\n"));
                 } else {
                     output.push_str(&format!("}} impl WireValue for {type_name} {{ fn write_wire(&self,cx:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{match self{{"));
-                    for (branch, variant) in union.branches.iter().zip(&variant_names) {
-                        if branch.selector == BranchSelector::InternalTag {
-                            output.push_str(&format!("Self::{variant}(value)=>rt::with_member(&cx.profile.tag.as_ref().ok_or_else(||rt::representation(\"tag model\"))?.key,{:?},value.clone()),",branch.wire_tag));
+                    for ((skel_branch, (wire_tag, _, _)), variant) in
+                        branches.iter().zip(&meta.branches).zip(&variant_names)
+                    {
+                        if skel_branch.internal_tag {
+                            output.push_str(&format!(
+                                "Self::{variant}(value)=>_skel_write_tagged(cx,{wire_tag:?},value.clone()),"
+                            ));
                         } else {
                             output.push_str(&format!("Self::{variant}(value)=>Ok(value.clone()),"));
                         }
                     }
-                    output.push_str("}} fn read_wire(cx:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{let value=value.into_value();");
-                    for (branch, variant) in union.branches.iter().zip(&variant_names) {
-                        output.push_str(&format!("if rt::branch_selector_matches(cx.prepared().metadata(),&{}, {:?},&value){{return Ok(Self::{variant}(value));}}",selector_code(&branch.selector),branch.wire_tag));
+                    let branch_entries: Vec<String> = meta
+                        .branches
+                        .iter()
+                        .map(|(wire_tag, selector, _)| {
+                            format!("({},{wire_tag:?})", selector_code(selector))
+                        })
+                        .collect();
+                    output.push_str(&format!(
+                        "}}}} fn read_wire(cx:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{let value=value.into_value();match _skel_select_branch(cx,&[{}],&value)?{{",
+                        branch_entries.join(",")
+                    ));
+                    for (pos, variant) in variant_names.iter().enumerate() {
+                        output.push_str(&format!("{pos}=>Ok(Self::{variant}(value)),"));
                     }
-                    output.push_str(&format!("Err(rt::representation(\"union branch\"))}} fn read_index()->Option<usize>{{Some({index})}} }}\n"));
+                    output.push_str(&format!(
+                        "_=>Err(rt::representation(\"union branch\"))}}}} fn read_index()->Option<usize>{{Some({index})}} }}\n"
+                    ));
                 }
             }
-            Shape::Sealed { tag, .. } => output.push_str(&format!("#[derive(Debug,Clone,PartialEq)] pub struct {type_name}(pub rt::JsonValue); impl WireValue for {type_name} {{ fn write_wire(&self,cx:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{rt::with_member(&cx.profile.tag.as_ref().ok_or_else(||rt::representation(\"tag model\"))?.key,{tag:?},self.0.clone())}} fn read_wire(_:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{let value=value.into_value();Ok(Self(value))}} fn read_index()->Option<usize>{{Some({index})}} }}\n")),
-            Shape::Never => output.push_str(&format!("#[derive(Debug,Clone,PartialEq)] pub enum {type_name} {{}} impl WireValue for {type_name} {{ fn write_wire(&self,_:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{match *self{{}}}} fn read_wire(_:&Context<'_>,_:Checked)->Result<Self,rt::RuntimeFailure>{{Err(rt::representation(\"never\"))}} }}\n")),
-            Shape::Alias { target } => output.push_str(&format!("pub type {type_name}={};\n", name(target))),
-            Shape::Opaque { .. } => return Err(RenderFailure::UndefinedType(node.id.clone())),
+            crate::skeleton::SkeletonShape::Sealed { tag, .. } => output.push_str(&format!("#[derive(Debug,Clone,PartialEq)] pub struct {type_name}(pub rt::JsonValue); impl WireValue for {type_name} {{ fn write_wire(&self,cx:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{_skel_write_tagged(cx,{tag:?},self.0.clone())}} fn read_wire(_:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{Ok(Self(value.into_value()))}} fn read_index()->Option<usize>{{Some({index})}} }}\n")),
+            crate::skeleton::SkeletonShape::Never => output.push_str(&format!("#[derive(Debug,Clone,PartialEq)] pub enum {type_name} {{}} impl WireValue for {type_name} {{ fn write_wire(&self,_:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{match *self{{}}}} fn read_wire(_:&Context<'_>,_:Checked)->Result<Self,rt::RuntimeFailure>{{Err(rt::representation(\"never\"))}} }}\n")),
+            crate::skeleton::SkeletonShape::Recursive(_) => {
+                return Err(RenderFailure::InvalidCheckedPlan(format!(
+                    "open recursive skeleton on {}",
+                    node.id
+                )))
+            }
         }
     }
     Ok(output)

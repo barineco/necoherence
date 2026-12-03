@@ -76,13 +76,15 @@ function outcome(exchange: Any, signature: number, description: Any, fallback = 
     return typedSlot(exchange, value, port.contract);
   }) };
 }
-function provider(G: Any, exchange: Any, description: Any): any {
+function provider(rt: Any, exchange: Any, description: Any): any {
   const signature = description.signature ?? 0;
   if (description.effect === "pure") return () => ({ tag: "Ok", value: outcome(exchange, signature, description) });
   const prepared = description.prepare[0];
   const request = prepared.tag === "ready" ? attemptInput(prepared.request) : null;
-  const contracts = Object.values(G).filter((value: any) => value && typeof value === "object" && Array.isArray(value.outcomes));
-  const operation = contracts[signature] as Any;
+  const rawSig = exchange.composition.problem.signatures[signature];
+  const formVal = rawSig?.form?.tag === "Operation" ? rawSig.form.value : undefined;
+  const opId = typeof formVal === "string" ? formVal : formVal?.name;
+  const operation = opId !== undefined ? rt.operation(opId) : { outcomes: rawSig.outcomes };
   return {
     transport: { encode: (value: any) => ({ tag: "Ok", value }), decode: (response: Any) => {
       const selected = description.decode.find((value: Any) => value.status === response.status);
@@ -193,17 +195,19 @@ function compositionInputFailureJson(failure: C.CompositionInputFailure): Any {
   return nestedFailure(failure.tag[0]!.toLowerCase() + failure.tag.slice(1), [failure.value]);
 }
 function initializeFailureJson(failure: Any): Any {
-  if (failure.tag === "CompositionInput") return { tag: "preparation", detail: compositionInputFailureJson(failure.value) };
+  const inner = failure?.tag === "Generation" ? failure.failure : failure;
+  if (inner?.tag === "CompositionInput") return { tag: "preparation", detail: compositionInputFailureJson(inner.value) };
   return { tag: "admission", detail: failure };
 }
-function execute(G: Any, testCase: Any, exchange: Any): Any {
-  const providers = Object.fromEntries(testCase.providers.map((value: Any, index: number) => [`call${index}`, provider(G, exchange, value)]));
+function execute(G: Any, assetBytes: Uint8Array, testCase: Any, exchange: Any): Any {
+  const initialized = G.initializeFromBytes(assetBytes);
+  if (initialized.tag === "Failed") return { case: testCase.case, progress: [], failure: initializeFailureJson(initialized.failure) };
+  const rt = initialized.runtime;
+  const providers = Object.fromEntries(testCase.providers.map((value: Any, index: number) => [`call${index}`, provider(rt, exchange, value)]));
   const initial = new Map(exchange.composition.problem.initial_inputs.map((value: Any) => [value.id, value.contract]));
   const arguments_ = Object.fromEntries(testCase.arguments.map((value: Any, index: number) => [`argument${index}`, typedSlot(exchange, value.value, initial.get(value.id))]));
-  const initialized = G.initialize();
-  if (initialized.tag === "Failed") return { case: testCase.case, progress: [], failure: initializeFailureJson(initialized.failure) };
-  let current = G.run(initialized.initialized, providers, arguments_, N.emptyNetworkState()), observationIndex = 0; const progress: Any[] = [];
-  while (current.tag === "Ok" && current.value.tag === "Pending") { const pending = current.value; progress.push({ tag: "pending", instruction: pending.instruction.tag.toLowerCase() }); current = G.resume(pending.execution, observation(testCase, testCase.observations[observationIndex++])); }
+  let current = rt.run(providers, arguments_, N.emptyNetworkState()), observationIndex = 0; const progress: Any[] = [];
+  while (current.tag === "Ok" && current.value.tag === "Pending") { const pending = current.value; progress.push({ tag: "pending", instruction: pending.instruction.tag.toLowerCase() }); current = rt.resume(pending.execution, observation(testCase, testCase.observations[observationIndex++])); }
   if (current.tag === "Failed") return { case: testCase.case, progress, failure: failureJson(current.failure.cause) };
   progress.push({ tag: "completed" }); const result = current.value.result;
   if (result.tag === "Success") { const goals = exchange.composition.problem.goal.outputs, values = goals.length === 1 ? [result.values] : result.values; return { case: testCase.case, progress, result: { tag: "success", outcome: goals.map((goal: Any, index: number) => [goal.id, slotJson(values[index], goal.contract, exchange)]) } }; }
@@ -212,12 +216,13 @@ function execute(G: Any, testCase: Any, exchange: Any): Any {
 }
 
 async function main() {
-  const modules = new Map<string, Promise<Any>>(), rows: Any[] = [];
+  const modules = new Map<string, Promise<{ mod: Any; assetBytes: Uint8Array }>>(), rows: Any[] = [];
   for (const testCase of document.cases) { try {
     const exchange = JSON.parse(testCase.exchange); let loaded = modules.get(testCase.exchange);
-    if (!loaded) { const name = `generated_${modules.size}.mts`, path = resolve(outputDirectory, name); const runtime = pathToFileURL(resolve(root, "packages/typescript/adapter/src/index.ts")).href;
-      const expectedPath = resolve(outputDirectory, `expected_${modules.size}.json`), inputPath = resolve(outputDirectory, `input_${modules.size}.json`); writeFileSync(expectedPath, S.encodeExpectedBasisWire(S.expectedSignatureBasis(exchange))); writeFileSync(inputPath, testCase.exchange); execFileSync("cargo", ["run", "--quiet", "--locked", "--manifest-path", resolve(root, "generator/rust/Cargo.toml"), "--bin", "necoherence-generate", "--", "--target", "typescript", "--expected", expectedPath, "--input", inputPath, "--output", path, "--runtime", runtime], { stdio: ["ignore", "ignore", "pipe"] }); loaded = import(pathToFileURL(path).href); modules.set(testCase.exchange, loaded); }
-    rows.push(execute(await loaded, testCase, exchange));
+    if (!loaded) { const idx = modules.size; const name = `generated_${idx}.mjs`, path = resolve(outputDirectory, name); const assetPath = resolve(outputDirectory, `generated_${idx}.graph.json.gz`); const runtime = pathToFileURL(resolve(root, "packages/typescript/adapter/src/index.ts")).href;
+      const expectedPath = resolve(outputDirectory, `expected_${idx}.json`), inputPath = resolve(outputDirectory, `input_${idx}.json`); writeFileSync(expectedPath, S.encodeExpectedBasisWire(S.expectedSignatureBasis(exchange))); writeFileSync(inputPath, testCase.exchange); execFileSync("cargo", ["run", "--quiet", "--locked", "--manifest-path", resolve(root, "generator/rust/Cargo.toml"), "--bin", "necoherence-generate", "--", "--target", "typescript", "--expected", expectedPath, "--input", inputPath, "--output", path, "--runtime", runtime], { stdio: ["ignore", "ignore", "pipe"] }); const assetBytes = new Uint8Array(readFileSync(assetPath)); loaded = import(pathToFileURL(path).href).then(mod => ({ mod, assetBytes })); modules.set(testCase.exchange, loaded); }
+    const { mod, assetBytes } = await loaded;
+    rows.push(execute(mod, assetBytes, testCase, exchange));
   } catch (failure) { rows.push({ case: testCase.case, progress: [], driverFailure: failure instanceof Error ? `${failure.name}: ${failure.message}` : String(failure) }); } }
   console.log(JSON.stringify(rows));
 }

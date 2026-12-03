@@ -619,10 +619,14 @@ fn composition_generation_does_not_check_unused_undefined_meaning() {
     let document = encode_signature_generation(&input).unwrap();
     assert!(!render_admitted(&input).is_empty());
     assert!(
-        necoherence_generator::renderer::render_signature_exchange_for(
+        necoherence_generator::renderer::render_signature_exchange(
             &necoherence_generator::renderer::Target::Rust,
             &necoherence::type_signatures::ExpectedSignatureBasis::of_input(&input),
-            &document
+            &document,
+            &necoherence_generator::renderer::RenderOptions {
+                demand: None,
+                graph_asset_name: "merge.graph.json.gz".into(),
+            },
         )
         .is_ok()
     );
@@ -775,10 +779,15 @@ fn duplicated_resource_certificate_is_a_duplicated_branch_resource_trace_failure
 
 fn render_admitted(input: &SignatureGenerationInput) -> String {
     let document = encode_signature_generation(input).unwrap();
-    necoherence_generator::renderer::render_signature_exchange_for(
+    necoherence_generator::renderer::render_signature_exchange(
         &necoherence_generator::renderer::Target::Rust,
         &necoherence::type_signatures::ExpectedSignatureBasis::of_input(input),
         &document,
+        &necoherence_generator::renderer::RenderOptions {
+            demand: None,
+            graph_asset_name: "merge.graph.json.gz".into(),
+        },
     )
     .unwrap()
+    .primary_source
 }

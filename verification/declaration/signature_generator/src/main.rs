@@ -190,11 +190,26 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let output = match command.as_deref() {
         Some("schema") => signature_generation_schema().to_string(),
         Some("render" | "render-composition" | "render-synthetic") => {
-            necoherence_generator::renderer::render_signature_exchange_for(
+            let asset_path = std::env::args().nth(2);
+            let asset_name = asset_path
+                .as_deref()
+                .and_then(|p| std::path::Path::new(p).file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or("generated.graph.json.gz")
+                .to_owned();
+            let artifacts = necoherence_generator::renderer::render_signature_exchange(
                 &necoherence_generator::renderer::Target::Rust,
                 &ExpectedSignatureBasis::of_input(&input),
                 &encode_signature_generation(&input)?,
-            )?
+                &necoherence_generator::renderer::RenderOptions {
+                    demand: None,
+                    graph_asset_name: asset_name,
+                },
+            )?;
+            if let Some(path) = asset_path {
+                std::fs::write(path, &artifacts.compressed_graph)?;
+            }
+            artifacts.primary_source
         }
         _ => encode_signature_generation(&input)?,
     };

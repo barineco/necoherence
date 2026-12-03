@@ -4,7 +4,9 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 use necoherence::semantic_exchange::decode_signature_generation;
-use necoherence_generator::renderer::{render_signature_exchange_for, RenderFailure, Target};
+use necoherence_generator::renderer::{
+    render_signature_exchange, RenderFailure, RenderOptions, Target,
+};
 
 #[test]
 fn gleam_target_reports_identifier_collision() {
@@ -15,7 +17,12 @@ fn gleam_target_reports_identifier_collision() {
     .unwrap();
     let input = decode_signature_generation(&text).unwrap();
     let expected = necoherence::type_signatures::ExpectedSignatureBasis::of_input(&input);
-    let failure = render_signature_exchange_for(&Target::Gleam, &expected, &text).unwrap_err();
+    let options = RenderOptions {
+        demand: None,
+        graph_asset_name: "collision.graph.json.gz".into(),
+    };
+    let failure =
+        render_signature_exchange(&Target::Gleam, &expected, &text, &options).unwrap_err();
     assert!(matches!(
         failure,
         RenderFailure::IdentifierCollision { ref namespace, ref name, .. }

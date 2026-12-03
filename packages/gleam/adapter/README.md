@@ -92,7 +92,7 @@ network_effect.prepare, network_effect.retry
 
 ソルバーが探索対象とする型付き遷移モデルは、モジュール `typed_mapping` で定義されています。モデル定義とソルバーの探索結果については [docs/typed-transition-model.md](../../../docs/typed-transition-model.md) を参照してください。
 
-## 残余の書き出し
+## 残余の記録
 
 モジュール `necoherence/semantic_residual_record` は、残余の記録に関する関数を提供します。その中の `encode_semantic_residual` は、値の検証が返した残余を、`neco-quotient` の正規のバイト列として書き出します。入力は、生成の `basis`、型の参照、値、義務の列であり、出力はバイト列または失敗です。
 
@@ -143,8 +143,10 @@ network_effect.prepare, network_effect.retry
 
 - `basis` の計算: `necoherence/semantic_signatures.generation_basis`
 - 受け入れ検証: `necoherence/semantic_signatures.admit_generation`
+- 圧縮ファイルからの受け入れ検証: `necoherence/semantic_signatures.admit_compressed_generation` ( 失敗型 `CompressedGraphFailure` )
+- 生成対象範囲の照合: `necoherence/semantic_signatures.admit_materialization_requirement`
 
-生成識別値 `basis` と受け入れ検証の規則は [docs/generation.md](../../../docs/generation.md) を参照してください。
+生成コードは、利用者が任意の経路で読み込んだ `.graph.json.gz` のバイト列を初期化関数へ一度だけ渡して検証します。生成手順、利用上の利点、および生成識別値 `basis` と受け入れ検証の規則は [docs/generation.md](../../../docs/generation.md) を参照してください。
 
 ## 合成の実行
 

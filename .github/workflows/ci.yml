@@ -51,7 +51,7 @@ jobs:
           python-version-file: packages/python/adapter/pyproject.toml
       - name: Install neco-quotient packages from PyPI
         run: |
-          python -m pip install "neco-quotient-certificate==0.2.0" "neco-quotient-application==0.1.0" "neco-quotient-retention==0.1.0" "neco-quotient-encoding==0.1.0"
+          python -m pip install "neco-quotient-certificate==0.2.1" "neco-quotient-application==0.1.1" "neco-quotient-retention==0.1.1" "neco-quotient-encoding==0.1.1"
       - name: Install build and test dependencies
         working-directory: packages/python/adapter
         run: python -m pip install build .[dev]
@@ -217,22 +217,22 @@ jobs:
             lib/error_prone_core-2.51.0-with-dependencies.jar | shasum -a 256 -c -
           find src/main/java -name '*.java' -print0 \
             | xargs -0 javac -J-Duser.language=en --release 21 $NCOH_JAVAC_FLAGS "$NCOH_ERROR_PRONE_PLUGIN" -sourcepath "$NCOH_NECO_QUOTIENT_JAVA:$NCOH_NECO_QUOTIENT_APPLICATION_JAVA:$NCOH_NECO_QUOTIENT_RETENTION_JAVA:$NCOH_NECO_QUOTIENT_ENCODING_JAVA" -d build/classes
-          jar --create --file build/necoherence-0.3.0.jar -C build/classes .
+          jar --create --file build/necoherence-0.4.0.jar -C build/classes .
           find src/test/java -name '*.java' -print0 \
             | xargs -0 javac -J-Duser.language=en --release 21 $NCOH_JAVAC_FLAGS "$NCOH_ERROR_PRONE_PLUGIN" \
                 -sourcepath "$NCOH_NECO_QUOTIENT_JAVA:$NCOH_NECO_QUOTIENT_APPLICATION_JAVA:$NCOH_NECO_QUOTIENT_RETENTION_JAVA:$NCOH_NECO_QUOTIENT_ENCODING_JAVA" \
-                -cp "build/necoherence-0.3.0.jar:lib/junit-platform-console-standalone-1.10.2.jar" \
+                -cp "build/necoherence-0.4.0.jar:lib/junit-platform-console-standalone-1.10.2.jar" \
                 -d build/test-classes
           java -Duser.language=en -jar lib/junit-platform-console-standalone-1.10.2.jar execute \
-            --class-path build/necoherence-0.3.0.jar:build/test-classes --scan-class-path
+            --class-path build/necoherence-0.4.0.jar:build/test-classes --scan-class-path
           mkdir -p ../../../verification/network_effect/java_driver/classes
           javac -J-Duser.language=en --release 21 $NCOH_JAVAC_FLAGS "$NCOH_ERROR_PRONE_PLUGIN" \
-            -cp "build/necoherence-0.3.0.jar:lib/junit-platform-console-standalone-1.10.2.jar" \
+            -cp "build/necoherence-0.4.0.jar:lib/junit-platform-console-standalone-1.10.2.jar" \
             -d ../../../verification/network_effect/java_driver/classes \
             ../../../verification/network_effect/java_driver/NetworkEffectRunner.java \
             ../../../verification/network_effect/java_driver/NetworkEffectRunnerIntegerCheck.java
           java -Duser.language=en -jar lib/junit-platform-console-standalone-1.10.2.jar execute \
-            --class-path build/necoherence-0.3.0.jar:../../../verification/network_effect/java_driver/classes \
+            --class-path build/necoherence-0.4.0.jar:../../../verification/network_effect/java_driver/classes \
             --select-class necoherence.network.NetworkEffectRunnerIntegerCheck
 
       - name: Run the main-form tests
@@ -246,12 +246,12 @@ jobs:
         run: |
           mkdir -p build/classes build/test-classes
           find src/main/java -name '*.java' -print0 \
-            | xargs -0 javac --release 21 $NCOH_JAVAC_FLAGS "$NCOH_ERROR_PRONE_PLUGIN" -cp ../build/necoherence-0.3.0.jar -d build/classes
-          jar --create --file build/necoherence-http-adapter-0.3.0.jar -C build/classes .
+            | xargs -0 javac --release 21 $NCOH_JAVAC_FLAGS "$NCOH_ERROR_PRONE_PLUGIN" -cp ../build/necoherence-0.4.0.jar -d build/classes
+          jar --create --file build/necoherence-http-adapter-0.4.0.jar -C build/classes .
           find src/test/java -name '*.java' -print0 \
-            | xargs -0 javac --release 21 $NCOH_JAVAC_FLAGS "$NCOH_ERROR_PRONE_PLUGIN" -cp ../build/necoherence-0.3.0.jar:build/classes -d build/test-classes
+            | xargs -0 javac --release 21 $NCOH_JAVAC_FLAGS "$NCOH_ERROR_PRONE_PLUGIN" -cp ../build/necoherence-0.4.0.jar:build/classes -d build/test-classes
           for test in NetworkEffectHttpSmoke NetworkEffectProgressionSmoke; do
-            java -cp ../build/necoherence-0.3.0.jar:build/classes:build/test-classes "necoherence.network.$test"
+            java -cp ../build/necoherence-0.4.0.jar:build/classes:build/test-classes "necoherence.network.$test"
           done
 
       - name: Set up Java 21 for the Maven Central artifacts
@@ -337,7 +337,7 @@ jobs:
           python-version-file: packages/python/adapter/pyproject.toml
       - name: Install neco-quotient packages from PyPI
         run: |
-          python -m pip install "neco-quotient-certificate==0.2.0" "neco-quotient-application==0.1.0" "neco-quotient-retention==0.1.0" "neco-quotient-encoding==0.1.0"
+          python -m pip install "neco-quotient-certificate==0.2.1" "neco-quotient-application==0.1.1" "neco-quotient-retention==0.1.1" "neco-quotient-encoding==0.1.1"
       - name: Read the Gleam version range from the package manifest
         id: gleam
         run: python -c "import tomllib; print('version=' + tomllib.load(open('packages/gleam/adapter/gleam.toml', 'rb'))['gleam'].replace(' and ', ' '))" >> "$GITHUB_OUTPUT"
@@ -429,7 +429,7 @@ jobs:
           python-version-file: packages/python/adapter/pyproject.toml
       - name: Install neco-quotient packages from PyPI
         run: |
-          python -m pip install "neco-quotient-certificate==0.2.0" "neco-quotient-application==0.1.0" "neco-quotient-retention==0.1.0" "neco-quotient-encoding==0.1.0"
+          python -m pip install "neco-quotient-certificate==0.2.1" "neco-quotient-application==0.1.1" "neco-quotient-retention==0.1.1" "neco-quotient-encoding==0.1.1"
       - name: Read the Gleam version range from the package manifest
         id: gleam
         run: python -c "import tomllib; print('version=' + tomllib.load(open('packages/gleam/adapter/gleam.toml', 'rb'))['gleam'].replace(' and ', ' '))" >> "$GITHUB_OUTPUT"
@@ -509,7 +509,7 @@ jobs:
           python-version-file: packages/python/adapter/pyproject.toml
       - name: Install neco-quotient packages from PyPI
         run: |
-          python -m pip install "neco-quotient-certificate==0.2.0" "neco-quotient-application==0.1.0" "neco-quotient-retention==0.1.0" "neco-quotient-encoding==0.1.0"
+          python -m pip install "neco-quotient-certificate==0.2.1" "neco-quotient-application==0.1.1" "neco-quotient-retention==0.1.1" "neco-quotient-encoding==0.1.1"
       - name: Read the Gleam version range from the package manifest
         id: gleam
         run: python -c "import tomllib; print('version=' + tomllib.load(open('packages/gleam/adapter/gleam.toml', 'rb'))['gleam'].replace(' and ', ' '))" >> "$GITHUB_OUTPUT"
@@ -618,6 +618,8 @@ jobs:
         run: |
           (cd solver/composition/lean && lake build NecoherenceCompositionSolver @necoherence/Necoherence)
           python solver/composition/verification/check.py
+      - name: Compare provider route candidate inspection and route selection between Lean and Rust
+        run: python solver/verification/check_provider_route.py
       - name: Compare kernel and generated composition execution
         run: |
           (cd generator/lean && lake build NecoherenceGenerator @necoherence/Necoherence)
@@ -678,7 +680,7 @@ jobs:
           python-version-file: packages/python/adapter/pyproject.toml
       - name: Install neco-quotient packages from PyPI
         run: |
-          python -m pip install "neco-quotient-certificate==0.2.0" "neco-quotient-application==0.1.0" "neco-quotient-retention==0.1.0" "neco-quotient-encoding==0.1.0"
+          python -m pip install "neco-quotient-certificate==0.2.1" "neco-quotient-application==0.1.1" "neco-quotient-retention==0.1.1" "neco-quotient-encoding==0.1.1"
       - name: Read the Gleam version range from the package manifest
         id: gleam
         run: python -c "import tomllib; print('version=' + tomllib.load(open('packages/gleam/adapter/gleam.toml', 'rb'))['gleam'].replace(' and ', ' '))" >> "$GITHUB_OUTPUT"
@@ -727,7 +729,7 @@ jobs:
           npm --prefix packages/typescript/adapter run build
           mkdir -p packages/java/adapter/build/classes
           find packages/java/adapter/src/main/java -name '*.java' -print0 | xargs -0 javac -J-Duser.language=en --release 21 -sourcepath "$NCOH_NECO_QUOTIENT_JAVA:$NCOH_NECO_QUOTIENT_APPLICATION_JAVA:$NCOH_NECO_QUOTIENT_RETENTION_JAVA:$NCOH_NECO_QUOTIENT_ENCODING_JAVA" -d packages/java/adapter/build/classes
-          jar --create --file packages/java/adapter/build/necoherence-0.3.0.jar -C packages/java/adapter/build/classes .
+          jar --create --file packages/java/adapter/build/necoherence-0.4.0.jar -C packages/java/adapter/build/classes .
           (cd verification/declaration/signature_admission && lake build)
       - name: Compare the admission results of the six languages
         run: python verification/declaration/signature_admission_compare.py

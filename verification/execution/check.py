@@ -32,8 +32,6 @@ def java_sourcepath() -> list[str]:
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
-# The build guard accepts cargo and gleam packages only under the workspace root and keeps one build lane per
-# package root, so the generated packages are built in a fixed directory of this worktree that is removed at exit.
 PACKAGES = HERE / "generated-packages"
 RUST_SCRATCH = PACKAGES / "generated-rust"
 GLEAM_SCRATCH = PACKAGES / "generated-gleam"
@@ -176,7 +174,7 @@ def cases() -> dict:
 def runners(input_path: Path, java_build: Path) -> dict[str, tuple[list[str], Path]]:
     java_library = os.environ.get(
         "NCOH_JAVA_EXECUTION_CLASSPATH",
-        str(ROOT / "packages/java/adapter/build/maven/io/github/barineco/necoherence/0.3.0/necoherence-0.3.0.jar"),
+        str(ROOT / "packages/java/adapter/build/maven/io/github/barineco/necoherence/0.4.0/necoherence-0.4.0.jar"),
     )
     return {
         "lean": (["lake", "env", "lean", "--run", "../../verification/execution/lean_runner.lean", str(input_path)], ROOT / "generator/lean"),
@@ -231,7 +229,7 @@ def main() -> int:
         if not selected or "java" in selected:
             java_library = os.environ.get(
                 "NCOH_JAVA_EXECUTION_CLASSPATH",
-                str(ROOT / "packages/java/adapter/build/maven/io/github/barineco/necoherence/0.3.0/necoherence-0.3.0.jar"),
+                str(ROOT / "packages/java/adapter/build/maven/io/github/barineco/necoherence/0.4.0/necoherence-0.4.0.jar"),
             )
             quotient_sources = sorted(str(source) for root in (NECO_QUOTIENT_JAVA, NECO_QUOTIENT_APPLICATION_JAVA, NECO_QUOTIENT_RETENTION_JAVA, NECO_QUOTIENT_ENCODING_JAVA) for source in Path(root).rglob("*.java"))
             command(["javac", "--release", "21", "-cp", java_library, *java_sourcepath(), "-d", str(java_build),

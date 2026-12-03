@@ -1759,6 +1759,23 @@ fn generated_carrier_library() -> TypeSignatureLibrary {
         key: "exact".into(),
         value: JsonValue::Dec("9007199254740993".into()),
     });
+    declaration.definitions.extend(
+        [
+            "wrapped_text",
+            "decimal",
+            "product",
+            "ordered_product",
+            "sealed",
+            "choice",
+            "never",
+        ]
+        .into_iter()
+        .map(|node_id| DefinitionInput {
+            id: format!("def_{node_id}"),
+            wire_identity: format!("Def_{node_id}"),
+            shape: SignatureDefinitionShape::Value(node_id.into()),
+        }),
+    );
     declaration.definitions.push(DefinitionInput {
         id: "operation".into(),
         wire_identity: "effect".into(),
@@ -1828,10 +1845,14 @@ fn pr01_stops_renderer_and_codegen_before_source_generation() {
     let document = encode_signature_generation(&input).unwrap();
 
     assert!(matches!(
-        necoherence_generator::renderer::render_signature_exchange_for(
+        necoherence_generator::renderer::render_signature_exchange(
             &necoherence_generator::renderer::Target::Rust,
             &expected,
-            &document
+            &document,
+            &necoherence_generator::renderer::RenderOptions {
+                demand: None,
+                graph_asset_name: "invariants.graph.json.gz".into(),
+            },
         ),
         Err(necoherence_generator::renderer::RenderFailure::Admission(ref failure))
             if matches!(
@@ -1912,9 +1933,9 @@ impl Owner {
 }
 
 fn main() {
-    let generation = initialize().unwrap();
+    let generation = initialize_from_bytes(include_bytes!("../graph.json.gz")).unwrap();
     generation.input();
-    let context = Context::new(&generation);
+    let context = initialize(&generation).unwrap();
     let reference = &graph(&generation).nodes.iter().find(|node| node.reference.definition_name.as_ref() == "product").unwrap().reference;
     assert!(decode::<product>(&context, reference, "{}").is_err());
     let defaulted = decode_with_defaults::<product>(&context, reference, "{}").unwrap();
@@ -2004,17 +2025,14 @@ fn main() {
     let input =
         assemble_signature_generation(declaration.clone(), None, operation_entrypoints()).unwrap();
     let generated = render_admitted(&input);
-    let profile_document = encode_value_profile(&declaration.profile).unwrap();
-    let program = format!(
-        "{generated}\n{}",
-        RUNNER.replace("__PROFILE__", &profile_document)
-    );
+    let program = format!("{}\n{}", generated.primary_source, RUNNER);
     let project =
         std::env::temp_dir().join(format!("necoherence-generated-rust-{}", std::process::id()));
     if project.exists() {
         fs::remove_dir_all(&project).unwrap();
     }
     fs::create_dir_all(project.join("src")).unwrap();
+    fs::write(project.join("graph.json.gz"), &generated.compressed_graph).unwrap();
     let necoherence_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../packages/rust/adapter")
         .canonicalize()
@@ -2022,9 +2040,8 @@ fn main() {
     fs::write(
         project.join("Cargo.toml"),
         format!(
-            "[package]\nname = \"generated-roundtrip\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[workspace]\n\n[dependencies]\nnecoherence = {{ path = {:?} }}\n{}",
-            necoherence_path,
-            certificate_patch()
+            "[package]\nname = \"generated-roundtrip\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[workspace]\n\n[dependencies]\nnecoherence = {{ path = {:?} }}\n",
+            necoherence_path
         ),
     )
     .unwrap();
@@ -2126,6 +2143,11 @@ fn keyword_field_library(fields: &[&str]) -> TypeSignatureLibrary {
             SignatureExtraMembers::Reject,
         ),
     ]);
+    declaration.definitions.push(DefinitionInput {
+        id: "def_keyword_product".into(),
+        wire_identity: "Def_keyword_product".into(),
+        shape: SignatureDefinitionShape::Value("keyword_product".into()),
+    });
     let operation = declaration
         .definitions
         .iter_mut()
@@ -2152,11 +2174,7 @@ fn keyword_field_library(fields: &[&str]) -> TypeSignatureLibrary {
     declaration
 }
 
-fn certificate_patch() -> String {
-    String::new()
-}
-
-fn run_field_consumer(identity: &str, source: &str, runner: &str) {
+fn run_field_consumer(identity: &str, source: &str, asset: &[u8], runner: &str) {
     let project = std::env::temp_dir().join(format!(
         "necoherence-field-{identity}-{}",
         std::process::id()
@@ -2165,13 +2183,13 @@ fn run_field_consumer(identity: &str, source: &str, runner: &str) {
         fs::remove_dir_all(&project).unwrap();
     }
     fs::create_dir_all(project.join("src")).unwrap();
+    fs::write(project.join("graph.json.gz"), asset).unwrap();
     let runtime = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../packages/rust/adapter")
         .canonicalize()
         .unwrap();
     fs::write(project.join("Cargo.toml"), format!(
-        "[package]\nname=\"field-consumer\"\nversion=\"0.0.0\"\nedition=\"2021\"\n[workspace]\n[dependencies]\nnecoherence={{path={runtime:?}}}\n{}",
-        certificate_patch()
+        "[package]\nname=\"field-consumer\"\nversion=\"0.0.0\"\nedition=\"2021\"\n[workspace]\n[dependencies]\nnecoherence={{path={runtime:?}}}\n"
     )).unwrap();
     fs::write(project.join("src/main.rs"), format!(
         "#![allow(non_camel_case_types,non_snake_case,unused_variables,unused_imports,dead_code)]\n{source}\n{runner}"
@@ -2198,19 +2216,29 @@ fn mismatched_reference_consumer(identity: &str, body: &str) {
         vec![],
         SignatureExtraMembers::Reject,
     ));
+    declaration.definitions.push(DefinitionInput {
+        id: "def_keyword_empty".into(),
+        wire_identity: "Def_keyword_empty".into(),
+        shape: SignatureDefinitionShape::Value("keyword_empty".into()),
+    });
     let input = assemble_signature_generation(declaration, None, operation_entrypoints()).unwrap();
-    let source = render_admitted(&input);
+    let rendered = render_admitted(&input);
     let runner = format!(
         r##"
 fn main() {{
-    let generation = initialize().unwrap();
-    let context = Context::new(&generation);
+    let generation = initialize_from_bytes(include_bytes!("../graph.json.gz")).unwrap();
+    let context = initialize(&generation).unwrap();
     let empty = &graph(&generation).nodes.iter().find(|node| node.reference.definition_name.as_ref() == "keyword_empty").unwrap().reference;
     {body}
 }}
 "##
     );
-    run_field_consumer(identity, &source, &runner);
+    run_field_consumer(
+        identity,
+        &rendered.primary_source,
+        &rendered.compressed_graph,
+        &runner,
+    );
 }
 
 #[test]
@@ -2236,7 +2264,8 @@ fn generated_decode_with_defaults_rejects_a_value_the_type_itself_rejects_under_
 fn generated_keyword_fields_preserve_type_label_wire_and_defaults() {
     let declaration = keyword_field_library(&["type", "label"]);
     let input = assemble_signature_generation(declaration, None, operation_entrypoints()).unwrap();
-    let source = render_admitted(&input);
+    let rendered = render_admitted(&input);
+    let source = &rendered.primary_source;
     assert!(source.contains("pub field_type:Option<rt::JsonValue>"));
     assert!(source.contains("pub label:Option<rt::JsonValue>"));
     assert!(source.contains("pub struct keyword_product"));
@@ -2246,12 +2275,13 @@ fn generated_keyword_fields_preserve_type_label_wire_and_defaults() {
     assert!(!source.contains("pub fn effect_call"));
     run_field_consumer(
         "type-label",
-        &source,
+        source,
+        &rendered.compressed_graph,
         r##"
 fn read_checked<T:WireValue>(cx:&Context<'_>,value:rt::JsonValue)->Result<T,rt::RuntimeFailure>{cx.checked_for::<T>(value).and_then(|value|T::read_wire(cx,value))}
 fn main() {
-    let generation = initialize().unwrap();
-    let context = Context::new(&generation);
+    let generation = initialize_from_bytes(include_bytes!("../graph.json.gz")).unwrap();
+    let context = initialize(&generation).unwrap();
     let reference = &graph(&generation).nodes.iter().find(|node| node.reference.definition_name.as_ref() == "keyword_product").unwrap().reference;
     let value = keyword_product { field_type: Some(rt::JsonValue::Bool(true)), label: Some(rt::JsonValue::Bool(false)) };
     let wire = value.write_wire(&context).unwrap();
@@ -2298,7 +2328,8 @@ fn accepted_rust_2021_keyword_fields_and_nonkeywords_compile() {
         operation_entrypoints(),
     )
     .unwrap();
-    let mut source = render_admitted(&input);
+    let rendered = render_admitted(&input);
+    let mut source = rendered.primary_source;
     let mut members = String::new();
     let mut expected = String::new();
     for field in &fields {
@@ -2326,18 +2357,23 @@ fn accepted_rust_2021_keyword_fields_and_nonkeywords_compile() {
         operation_entrypoints(),
     )
     .unwrap();
-    let prefixed = render_admitted(&prefixed);
+    let prefixed = render_admitted(&prefixed).primary_source;
     assert!(prefixed.contains("pub field_type:Option<rt::JsonValue>"));
     assert!(!prefixed.contains("pub field_field_type:"));
     source.push_str(&format!("\nmod prefixed_control {{ {prefixed} pub fn exercise() {{let _ = keyword_product {{field_type:None}};}} }}\n"));
     let runner = format!(
-        "fn read_checked<T:WireValue>(cx:&Context<'_>,value:rt::JsonValue)->Result<T,rt::RuntimeFailure>{{cx.checked_for::<T>(value).and_then(|value|T::read_wire(cx,value))}}fn main() {{let generation=initialize().unwrap();let context=Context::new(&generation);\
+        "fn read_checked<T:WireValue>(cx:&Context<'_>,value:rt::JsonValue)->Result<T,rt::RuntimeFailure>{{cx.checked_for::<T>(value).and_then(|value|T::read_wire(cx,value))}}fn main() {{let generation=initialize_from_bytes(include_bytes!(\"../graph.json.gz\")).unwrap();let context=initialize(&generation).unwrap();\
          let value=keyword_product{{{members}}};let wire=value.write_wire(&context).unwrap();\
          assert_eq!(wire,rt::JsonValue::Obj(vec![{expected}]));\
          assert_eq!(read_checked::<keyword_product>(&context, wire).unwrap(),value);\
          let _=EffectInput{{{members}}};let _=EffectOutcome0{{{members}}};prefixed_control::exercise();}}"
     );
-    run_field_consumer("all-keywords", &source, &runner);
+    run_field_consumer(
+        "all-keywords",
+        &source,
+        &rendered.compressed_graph,
+        &runner,
+    );
 }
 fn single_output_problem(
     declaration: &TypeSignatureLibrary,
@@ -2624,12 +2660,18 @@ fn public_derivation_solves_all_optional_nested_products_and_union_branches() {
     }
 }
 
-fn render_admitted(input: &SignatureGenerationInput) -> String {
+fn render_admitted(
+    input: &SignatureGenerationInput,
+) -> necoherence_generator::renderer::RenderedArtifacts {
     let document = encode_signature_generation(input).unwrap();
-    necoherence_generator::renderer::render_signature_exchange_for(
+    necoherence_generator::renderer::render_signature_exchange(
         &necoherence_generator::renderer::Target::Rust,
         &necoherence::type_signatures::ExpectedSignatureBasis::of_input(input),
         &document,
+        &necoherence_generator::renderer::RenderOptions {
+            demand: None,
+            graph_asset_name: "graph.json.gz".into(),
+        },
     )
     .unwrap()
 }

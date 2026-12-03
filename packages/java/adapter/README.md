@@ -5,9 +5,13 @@
 このパッケージは、Necoherence の Java 実装です。
 
 - Java 21
-- 実行時の依存関係は `neco-quotient` のみ
+- 実行時の依存関係は次の 4 パッケージのみ
+  - `neco-quotient-certificate`
+  - `neco-quotient-application`
+  - `neco-quotient-retention`
+  - `neco-quotient-encoding`
 
-公開先の Maven 座標は `io.github.barineco:necoherence:0.3.0` です。ソースから JAR ファイルをビルドしてクラスパスに追加して使用できます。
+公開先の Maven 座標は `io.github.barineco:necoherence:0.4.0` です。ソースから JAR ファイルをビルドしてクラスパスに追加して使用できます。
 
 ## 検証結果
 
@@ -73,8 +77,10 @@ static WireValue decide(WireValue expected, List<WireValue> sources,
 
 - `basis` の計算: `necoherence.semantic.TypeSignatures.basis`
 - 受け入れ検証: `necoherence.semantic.TypeSignatures.admitGeneration`
+- 圧縮ファイルからの受け入れ検証: `necoherence.semantic.TypeSignatures.admitCompressedGeneration` ( 失敗型 `TypeSignatures.CompressedGraphFailure` )
+- 生成対象範囲の照合: `necoherence.semantic.TypeSignatures.admitMaterializationRequirement`
 
-生成識別値 `basis` と受け入れ検証の規則は [docs/generation.md](../../../docs/generation.md) を参照してください。
+生成コードは、利用者が任意の経路で読み込んだ `.graph.json.gz` のバイト列を初期化関数へ一度だけ渡して検証します。生成手順、利用上の利点、および生成識別値 `basis` と受け入れ検証の規則は [docs/generation.md](../../../docs/generation.md) を参照してください。
 
 ## 合成の実行
 
@@ -93,8 +99,8 @@ static WireValue decide(WireValue expected, List<WireValue> sources,
 
 ## ビルドとテスト
 
-テストの実行には JUnit Platform Console Standalone 1.10.2 を使用します。
-ディレクトリ `packages/java/adapter/` で以下のコマンドを実行すると、Maven Central からテストランナーを `lib/` へダウンロードして SHA-256 チェックサムを照合し、コアパッケージおよびアダプターの JAR をビルドしてテストを実行します。
+テストの実行にはテストランナーおよび実行時依存の各 JAR を使用します。
+ディレクトリ `packages/java/adapter/` で以下のコマンドを実行すると、コアパッケージおよびアダプターの JAR をビルドし、必要な JAR を `lib/` へ配置してテストを実行します。
 
 ```bash
 ../build-maven.sh build
@@ -105,12 +111,22 @@ curl --fail --location --silent --show-error \
 printf '%s  %s\n' \
   a1de557821293ce903c213c694165fff532cf92081bac4238b9e05b35f04f43f \
   lib/junit-platform-console-standalone-1.10.2.jar | shasum -a 256 -c -
+for spec in \
+  "neco-quotient-certificate:0.2.0:738937c9d56f731fd2dadbebcc12852de068b0e9060ee76ab465624874c3362d" \
+  "neco-quotient-application:0.1.0:8ea2c5375e716b4c538a18dff6e3327cd5f21b4d3c292950d95fe5c6820380d9" \
+  "neco-quotient-retention:0.1.0:548f4ae83d78dc8539c5f996a17a70d1a1a380b6164d0935e483507e1d0876fb" \
+  "neco-quotient-encoding:0.1.0:14c72eb8b371c11ced49cfde1cc948bd6e15a0de31b2269df148b104656b4469"; do
+  IFS=: read -r artifact version sha <<< "$spec"
+  curl --fail --location --silent --show-error \
+    --output "lib/${artifact}-${version}.jar" \
+    "https://repo1.maven.org/maven2/io/github/barineco/${artifact}/${version}/${artifact}-${version}.jar"
+  printf '%s  %s\n' "$sha" "lib/${artifact}-${version}.jar" | shasum -a 256 -c -
+done
+deps="build/maven/io/github/barineco/necoherence/0.4.0/necoherence-0.4.0.jar:lib/*"
 find src/test/java -name '*.java' -print0 \
-  | xargs -0 javac -J-Duser.language=en --release 21 \
-      -cp "build/maven/io/github/barineco/necoherence/0.3.0/necoherence-0.3.0.jar:lib/junit-platform-console-standalone-1.10.2.jar" \
-      -d build/test-classes
+  | xargs -0 javac -J-Duser.language=en --release 21 -cp "$deps" -d build/test-classes
 java -Duser.language=en -jar lib/junit-platform-console-standalone-1.10.2.jar execute \
-  --class-path build/maven/io/github/barineco/necoherence/0.3.0/necoherence-0.3.0.jar:build/test-classes --scan-class-path
+  --class-path "$deps:build/test-classes" --scan-class-path
 ```
 
 ## ライセンス

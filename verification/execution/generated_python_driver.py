@@ -21,9 +21,15 @@ import necoherence.network_effect as ne
 import necoherence.semantic_composition as sc
 import necoherence.semantic_execution as se
 from network_failure import network_failure_json
+from necoherence.generated_runtime import (
+    CompressedGenerationFailure,
+    RunPending,
+    StartExecution,
+    python_field_attributes,
+)
 from necoherence.request_progression import ExecutionHandle, RequestIdentity
 from necoherence.signature_values import ABSENT, CertificateMismatchFailure, UnresolvedValueFailure, ValueFailure, exact_encode
-from necoherence.type_signatures import ExpectedSignatureBasis, admit_signature_generation, encode_expected_signature_basis
+from necoherence.type_signatures import CompositionInput, ExpectedSignatureBasis, admit_signature_generation, encode_expected_signature_basis
 
 GENERATOR_MANIFEST = ROOT / "generator/rust/Cargo.toml"
 
@@ -41,7 +47,7 @@ def render_source(expected, exchange):
         )
         if completed.returncode != 0:
             raise RuntimeError(completed.stderr.strip())
-        return output_path.read_text(encoding="utf-8")
+        return output_path.read_text(encoding="utf-8"), output_path.with_name("generated.graph.json.gz").read_bytes()
 
 
 def attempt_input(description):
@@ -52,41 +58,44 @@ def attempt_input(description):
     )
 
 
-def raw_value(module, value, type_id):
+def raw_value(runtime, value, type_id):
     if value["tag"] == "absent": return ABSENT
     if value["tag"] == "null": return None
-    return module.CODECS[type_id][0](value["value"])
+    return runtime.decode(type_id, value["value"])
 
 
-def outcome(module, exchange, signature, description, *, fallback=False):
-    candidates = [(name, value) for name, value in module.__dict__.items() if name.startswith(f"Outcome{signature}K")]
-    selected = next((value for _, value in candidates if getattr(value, "outcome_id", None) == description["outcome"]), None)
-    if selected is None and fallback: selected = candidates[0][1]
-    if selected is None: raise ValueError(f"unrepresentable outcome {description['outcome']}")
+def outcome(runtime, exchange, signature, description, *, fallback=False):
     declared = exchange["composition"]["problem"]["signatures"][signature]["outcomes"]
-    contract = next((value for value in declared if value["id"] == description["outcome"]), declared[0] if fallback else None)
+    contract = next((value for value in declared if value["id"] == description["outcome"]), None)
+    if contract is None and fallback:
+        contract = declared[0]
+    if contract is None:
+        raise ValueError(f"unrepresentable outcome {description['outcome']}")
     ports = {value["id"]: value["contract"]["type_id"] for value in contract["value_ports"]}
-    supplied = {value["id"]: raw_value(module, value["value"], ports[value["id"]]) for value in description["outputs"] if value["id"] in ports}
-    return selected(**{field.name: supplied.get(field.name, False) for field in fields(selected)})
+    supplied = {value["id"]: raw_value(runtime, value["value"], ports[value["id"]]) for value in description["outputs"] if value["id"] in ports}
+    mapped = python_field_attributes([port["id"] for port in contract["value_ports"]])
+    kwargs = {attr: supplied.get(pid, False) for pid, attr in mapped}
+    return runtime.outcome(signature, contract["id"], **kwargs)
 
 
-def generated_provider(module, exchange, description):
+def generated_provider(runtime, exchange, description):
     signature = description.get("signature", 0)
     if description["effect"] == "pure":
-        returned = outcome(module, exchange, signature, description)
+        returned = outcome(runtime, exchange, signature, description)
         return lambda _: returned
     prepared = description["prepare"][0]
     request = attempt_input(prepared["request"]) if prepared["tag"] == "ready" else None
+    declared_ids = {value["id"] for value in exchange["composition"]["problem"]["signatures"][signature]["outcomes"]}
     def decode(response):
         selected = next(value for value in description["decode"] if value["status"] == response.status)
         if "failure" in selected: return se.ProviderFailure(sc.SiteId(selected["failure"].get("site", "operation")), selected["failure"]["message"])
-        return outcome(module, exchange, signature, selected)
+        return outcome(runtime, exchange, signature, selected)
     def prepare(_):
         if prepared["tag"] == "ready": return se.ReadyCall(request)
-        return se.CompletedCall(outcome(module, exchange, signature, prepared, fallback=True))
+        return se.CompletedCall(outcome(runtime, exchange, signature, prepared, fallback=True))
     claimed = prepared.get("outcome", "")
     return se.NetworkBinding(se.NetworkTransport(lambda _: request, decode), prepare,
-        lambda returned: claimed if claimed and not any(getattr(value, "outcome_id", None) == claimed for name, value in module.__dict__.items() if name.startswith(f"Outcome{signature}K")) else returned.outcome_id)
+        lambda returned: claimed if claimed and claimed not in declared_ids else returned.outcome_id)
 
 
 def request_for(case, index):
@@ -113,10 +122,10 @@ def plain(value):
     return value
 
 
-def slot_json(module, value, contract):
+def slot_json(runtime, value, contract):
     if value is ABSENT: return {"tag": "absent"}
     if value is None and contract["nullable"]: return {"tag": "null"}
-    return {"tag": "present", "value": plain(module.CODECS[contract["type_id"]][1](value))}
+    return {"tag": "present", "value": plain(runtime.encode(contract["type_id"], value))}
 
 
 def failure_json(value):
@@ -267,35 +276,40 @@ def failure_detail(value):
     }
 
 
-def execute(module, case, exchange):
-    providers = module.Providers(**{f"call{index}": generated_provider(module, exchange, description) for index, description in enumerate(case["providers"])})
-    initial = {value["id"]: value["contract"]["type_id"] for value in exchange["composition"]["problem"]["initial_inputs"]}
-    arguments = module.Arguments(**{value["id"]: raw_value(module, value["value"], initial[value["id"]]) for value in case["arguments"]})
+def execute(module, asset_bytes, case, exchange):
     progress = []
-    generation = module.initialize()
-    if isinstance(generation, module.InitializePreparation):
-        return {"case": case["case"], "progress": progress, "failure": {"tag": "preparation", "detail": failure_detail(generation.failure)}}
-    if isinstance(generation, module.InitializeAdmission):
-        raise generation.failure
-    current = module.run(generation, providers, arguments, ne.empty_network_state())
-    if isinstance(current, module.StartExecution):
+    try:
+        runtime = module.initialize_from_bytes(asset_bytes)
+    except CompressedGenerationFailure as err:
+        cause = err.cause.cause if isinstance(err.cause, CompositionInput) else err.cause
+        if isinstance(cause, sc.CompositionInputFailure):
+            return {"case": case["case"], "progress": progress, "failure": {"tag": "preparation", "detail": failure_detail(cause)}}
+        raise
+    providers = {f"call{index}": generated_provider(runtime, exchange, description) for index, description in enumerate(case["providers"])}
+    initial_defs = [item for item in exchange["composition"]["problem"]["initial_inputs"] if item.get("source", {}).get("tag") == "Argument"]
+    initial = {value["id"]: value["contract"]["type_id"] for value in initial_defs}
+    arg_map = dict(python_field_attributes([item["id"] for item in initial_defs]))
+    arguments = runtime.arguments(**{arg_map[value["id"]]: raw_value(runtime, value["value"], initial[value["id"]]) for value in case["arguments"]})
+    current = runtime.run(providers, arguments, ne.empty_network_state())
+    if isinstance(current, StartExecution):
         current = current.failure
     observations = iter(case["observations"])
-    while isinstance(current, module.RunPending):
+    while isinstance(current, RunPending):
         progress.append({"tag": "pending", "instruction": "send" if isinstance(current.instruction, se.Send) else "observe"})
-        current = module.resume(current.execution, observation(case, next(observations)))
+        current = runtime.resume(current.execution, observation(case, next(observations)))
     if isinstance(current, se.RunFailure):
         return {"case": case["case"], "progress": progress, "failure": failure_json(current.cause)}
     progress.append({"tag": "completed"})
     result = current.result
-    if isinstance(result, module.ResultSuccess):
+    if result.type_id == "ResultSuccess":
         goals = exchange["composition"]["problem"]["goal"]["outputs"]
-        values = [[goal["id"], slot_json(module, getattr(result, field.name), goal["contract"])] for field, goal in zip(fields(result), goals)]
+        goal_map = python_field_attributes([goal["id"] for goal in goals])
+        values = [[goal["id"], slot_json(runtime, getattr(result, attr), goal["contract"])] for (_pid, attr), goal in zip(goal_map, goals)]
         terminal = {"tag": "success", "outcome": values}
     else:
-        index = int(result.__class__.__name__.removeprefix("ResultFailure"))
+        index = int(result.type_id.removeprefix("ResultFailure"))
         failure = exchange["composition"]["problem"]["goal"]["failures"][index]
-        terminal = {"tag": "failure", "embedding": failure["id"], "value": slot_json(module, result.value, failure["contract"])}
+        terminal = {"tag": "failure", "embedding": failure["id"], "value": slot_json(runtime, result.value, failure["contract"])}
     return {"case": case["case"], "progress": progress, "result": terminal}
 
 
@@ -308,13 +322,14 @@ for case in document["cases"]:
         key = case["exchange"]
         if key not in modules:
             admit_signature_generation(ExpectedSignatureBasis.of_exchange(exchange), key)
-            source = render_source(json.loads(encode_expected_signature_basis(ExpectedSignatureBasis.of_exchange(exchange))), key)
+            source, asset_bytes = render_source(json.loads(encode_expected_signature_basis(ExpectedSignatureBasis.of_exchange(exchange))), key)
             compile(source, "<generated-composition>", "exec")
             module = types.ModuleType(f"generated_{len(modules)}")
             sys.modules[module.__name__] = module
             exec(source, module.__dict__)
-            modules[key] = module
-        rows.append(execute(modules[key], case, exchange))
+            modules[key] = (module, asset_bytes)
+        module, asset_bytes = modules[key]
+        rows.append(execute(module, asset_bytes, case, exchange))
     except Exception as failure:
         rows.append({"case": case["case"], "progress": [], "driverFailure": f"{failure.__class__.__name__}: {failure}"})
 print(json.dumps(rows, separators=(",", ":")))

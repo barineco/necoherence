@@ -334,6 +334,21 @@ pub fn branch_selector_matches(
         BranchSelector::Otherwise => true,
     }
 }
+pub use crate::compressed_graph::{
+    admit_compressed_signature_generation, admit_compressed_signature_generation_with_limit,
+    compressed_graph_sha256, CompressedGraphFailure, GenerationBasisMismatch,
+    DEFAULT_MAX_DECOMPRESSED_BYTES,
+};
+pub use crate::signature_admission::{
+    admit_materialization_requirement, canonical_basis_digest, materialized_scope_digest,
+    CheckedMaterializationScope, MaterializationAdmissionFailure,
+    MaterializationRequirementMismatch,
+};
+pub use crate::type_signatures::{
+    DefinitionKind, MaterializationLookup, MaterializationManifest, MaterializationRequirement,
+    MaterializedDefinition, MaterializedType, NotMaterialized, UnknownTarget,
+};
+
 pub fn select_branch(
     metadata: &PreparedMetadata<'_>,
     reference: &TypeRef,

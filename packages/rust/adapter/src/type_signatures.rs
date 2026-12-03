@@ -558,3 +558,74 @@ pub struct SignatureGenerationInput {
     pub composition: Option<serde_json::Value>,
     pub entrypoints: Vec<SignatureEntrypoint>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DefinitionKind {
+    Value,
+    Message,
+    Operation,
+    Symbol,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaterializedDefinition {
+    pub definition_id: String,
+    pub wire_identity: String,
+    pub kind: DefinitionKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaterializedType {
+    pub type_id: String,
+    pub rust_type: String,
+    pub type_ref: TypeRef,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotMaterialized {
+    pub target_ref: String,
+    pub materialized_scope_digest: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownTarget {
+    pub target_ref: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MaterializationLookup<T> {
+    Materialized(T),
+    NotMaterialized(NotMaterialized),
+    UnknownTarget(UnknownTarget),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaterializationManifest {
+    pub definitions: Vec<String>,
+    pub entrypoints: Vec<String>,
+    pub public_types: Vec<String>,
+    pub types: Vec<String>,
+}
+
+impl MaterializationManifest {
+    pub fn canonical(
+        definitions: impl IntoIterator<Item = String>,
+        entrypoints: impl IntoIterator<Item = String>,
+        public_types: impl IntoIterator<Item = String>,
+        types: impl IntoIterator<Item = String>,
+    ) -> Self {
+        let sort_unique = |iter: std::collections::BTreeSet<String>| iter.into_iter().collect();
+        Self {
+            definitions: sort_unique(definitions.into_iter().collect()),
+            entrypoints: sort_unique(entrypoints.into_iter().collect()),
+            public_types: sort_unique(public_types.into_iter().collect()),
+            types: sort_unique(types.into_iter().collect()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaterializationRequirement {
+    pub basis: SignatureGenerationBasis,
+    pub materialized_scope_digest: String,
+}

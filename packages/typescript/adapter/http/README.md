@@ -5,7 +5,7 @@
 ネットワーク副作用コマンドを TypeScript で実行する追加アダプターパッケージであり、HTTP クライアントには標準の `fetch` を使用します。コアパッケージ ( `necoherence` ) は副作用状態を管理し、本アダプターから渡された I/O 観測結果を受け取って状態機械を更新します。両パッケージは同一バージョンでインストールして使用します。
 
 ```bash
-npm install necoherence@0.3.0 necoherence-http-adapter@0.3.0
+npm install necoherence@0.4.0 necoherence-http-adapter@0.4.0
 ```
 
 ## 使い方

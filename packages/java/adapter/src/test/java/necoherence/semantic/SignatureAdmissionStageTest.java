@@ -137,4 +137,101 @@ final class SignatureAdmissionStageTest {
         assertEquals(null, unexpected[0]);
         assertEquals(GenerationFailureKind.CERTIFICATE, failure[0].kind());
     }
+
+    @Test
+    void compressedGraphHandlesRfcVectorsAndFailureKinds() throws Exception {
+        byte[] payload = ("AB".repeat(200) + "0123456789!@#$%^&*()").getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        java.io.ByteArrayOutputStream gzOut = new java.io.ByteArrayOutputStream();
+        try (java.util.zip.GZIPOutputStream gzos = new java.util.zip.GZIPOutputStream(gzOut)) {
+            gzos.write(payload);
+        }
+        byte[] standardGz = gzOut.toByteArray();
+        org.junit.jupiter.api.Assertions.assertArrayEquals(payload, TypeSignatures.gunzipSingleMember(standardGz, TypeSignatures.DEFAULT_MAX_DECOMPRESSED_BYTES));
+        org.junit.jupiter.api.Assertions.assertArrayEquals(payload, TypeSignatures.gunzipSingleMember(standardGz, payload.length));
+        TypeSignatures.CompressedGraphFailure over = assertThrows(
+            TypeSignatures.CompressedGraphFailure.class,
+            () -> TypeSignatures.gunzipSingleMember(standardGz, payload.length - 1)
+        );
+        assertEquals(TypeSignatures.CompressedGraphFailure.Kind.SIZE_LIMIT_EXCEEDED, over.kind());
+
+        java.io.ByteArrayOutputStream hdr = new java.io.ByteArrayOutputStream();
+        hdr.write(new byte[]{0x1F, (byte) 0x8B, 8, 0x02 | 0x04 | 0x08 | 0x10, 0, 0, 0, 0, 0, (byte) 255, 2, 0, 'E', 'X'});
+        hdr.write("a.json\0note\0".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        java.util.zip.CRC32 hcrc = new java.util.zip.CRC32();
+        byte[] hdrBytes = hdr.toByteArray();
+        hcrc.update(hdrBytes);
+        int hcrc16 = (int) (hcrc.getValue() & 0xFFFFL);
+        hdr.write(hcrc16 & 0xFF);
+        hdr.write((hcrc16 >>> 8) & 0xFF);
+        java.util.zip.Deflater stored = new java.util.zip.Deflater(java.util.zip.Deflater.NO_COMPRESSION, true);
+        stored.setInput(payload);
+        stored.finish();
+        byte[] defBuf = new byte[payload.length + 64];
+        int defLen = stored.deflate(defBuf);
+        stored.end();
+        hdr.write(defBuf, 0, defLen);
+        java.util.zip.CRC32 pcrc = new java.util.zip.CRC32();
+        pcrc.update(payload);
+        long c = pcrc.getValue();
+        long s = payload.length;
+        hdr.write(new byte[]{
+            (byte) (c & 0xFF), (byte) ((c >>> 8) & 0xFF), (byte) ((c >>> 16) & 0xFF), (byte) ((c >>> 24) & 0xFF),
+            (byte) (s & 0xFF), (byte) ((s >>> 8) & 0xFF), (byte) ((s >>> 16) & 0xFF), (byte) ((s >>> 24) & 0xFF)
+        });
+        byte[] withHeaders = hdr.toByteArray();
+        org.junit.jupiter.api.Assertions.assertArrayEquals(payload, TypeSignatures.gunzipSingleMember(withHeaders, 4096));
+
+        byte[] badHcrc = withHeaders.clone();
+        badHcrc[hdrBytes.length + 1] ^= (byte) 0xFF;
+        assertEquals(TypeSignatures.CompressedGraphFailure.Kind.DECOMPRESSION,
+            assertThrows(TypeSignatures.CompressedGraphFailure.class, () -> TypeSignatures.gunzipSingleMember(badHcrc, 4096)).kind());
+
+        byte[] badCm = standardGz.clone();
+        badCm[2] = 7;
+        assertEquals(TypeSignatures.CompressedGraphFailure.Kind.DECOMPRESSION,
+            assertThrows(TypeSignatures.CompressedGraphFailure.class, () -> TypeSignatures.gunzipSingleMember(badCm, 4096)).kind());
+
+        byte[] badFlg = standardGz.clone();
+        badFlg[3] = 0x20;
+        assertEquals(TypeSignatures.CompressedGraphFailure.Kind.DECOMPRESSION,
+            assertThrows(TypeSignatures.CompressedGraphFailure.class, () -> TypeSignatures.gunzipSingleMember(badFlg, 4096)).kind());
+
+        byte[] trailing = java.util.Arrays.copyOf(standardGz, standardGz.length + 1);
+        assertEquals(TypeSignatures.CompressedGraphFailure.Kind.DECOMPRESSION,
+            assertThrows(TypeSignatures.CompressedGraphFailure.class, () -> TypeSignatures.gunzipSingleMember(trailing, 4096)).kind());
+
+        byte[] multi = new byte[standardGz.length * 2];
+        System.arraycopy(standardGz, 0, multi, 0, standardGz.length);
+        System.arraycopy(standardGz, 0, multi, standardGz.length, standardGz.length);
+        assertEquals(TypeSignatures.CompressedGraphFailure.Kind.DECOMPRESSION,
+            assertThrows(TypeSignatures.CompressedGraphFailure.class, () -> TypeSignatures.gunzipSingleMember(multi, 4096)).kind());
+
+        WireValue lib = library();
+        GenerationBasis expected = new GenerationBasis(basisFor(lib, NIL), null);
+        GenerationBasis expectedCopy = GenerationBasis.decode(expected.encode());
+        assertEquals(expected, expectedCopy);
+        assertEquals(expected.hashCode(), expectedCopy.hashCode());
+
+        java.io.ByteArrayOutputStream badUtf8Out = new java.io.ByteArrayOutputStream();
+        try (java.util.zip.GZIPOutputStream gzos = new java.util.zip.GZIPOutputStream(badUtf8Out)) {
+            gzos.write(new byte[]{(byte) 0xFF, (byte) 0xFE, (byte) 0xFD});
+        }
+        byte[] badUtf8Gz = badUtf8Out.toByteArray();
+        assertEquals(TypeSignatures.CompressedGraphFailure.Kind.ASSET_DIGEST_MISMATCH,
+            assertThrows(TypeSignatures.CompressedGraphFailure.class, () -> TypeSignatures.admitCompressedGeneration(expected, "0".repeat(64), badUtf8Gz)).kind());
+        assertEquals(TypeSignatures.CompressedGraphFailure.Kind.INVALID_UTF8,
+            assertThrows(TypeSignatures.CompressedGraphFailure.class, () -> TypeSignatures.admitCompressedGeneration(expected, TypeSignatures.compressedGraphSha256(badUtf8Gz), badUtf8Gz)).kind());
+
+        java.io.ByteArrayOutputStream badJsonOut = new java.io.ByteArrayOutputStream();
+        try (java.util.zip.GZIPOutputStream gzos = new java.util.zip.GZIPOutputStream(badJsonOut)) {
+            gzos.write("{bad-json".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        }
+        byte[] badJsonGz = badJsonOut.toByteArray();
+        TypeSignatures.CompressedGraphFailure genErr = assertThrows(
+            TypeSignatures.CompressedGraphFailure.class,
+            () -> TypeSignatures.admitCompressedGeneration(expected, TypeSignatures.compressedGraphSha256(badJsonGz), badJsonGz)
+        );
+        assertEquals(TypeSignatures.CompressedGraphFailure.Kind.GENERATION, genErr.kind());
+        org.junit.jupiter.api.Assertions.assertNotNull(genErr.generationFailure());
+    }
 }

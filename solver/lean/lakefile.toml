@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 name = "necoherence-solver"
-version = "0.3.0"
+version = "0.4.0"
 defaultTargets = ["NecoherenceSolver", "NecoherenceSolverTest"]
 
 [[require]]
@@ -11,8 +11,8 @@ path = "../../packages/lean"
 
 [[lean_lib]]
 name = "NecoherenceSolver"
-roots = ["NecoherenceSolver.TypedMappingSolver", "NecoherenceSolver.TypedMappingWire"]
+roots = ["NecoherenceSolver.TypedMappingSolver", "NecoherenceSolver.TypedMappingWire", "NecoherenceSolver.ProviderRouteSolver"]
 
 [[lean_lib]]
 name = "NecoherenceSolverTest"
-roots = ["NecoherenceSolverTest.TypedMappingSolverTest"]
+roots = ["NecoherenceSolverTest.TypedMappingSolverTest", "NecoherenceSolverTest.ProviderRouteSolverTest"]

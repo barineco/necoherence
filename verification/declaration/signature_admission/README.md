@@ -54,17 +54,17 @@ lake build
 4. Java: JAR ファイルをビルドして指定
 5. Rust / Gleam: 各言語のエントリポイントをビルド
 
-パッケージ TypeScript の依存関係インストールとビルド:
+TypeScript パッケージの依存関係インストールとビルド:
 
 ```sh
 npm --prefix packages/typescript/adapter ci
 npm --prefix packages/typescript/adapter run build
 ```
 
-パッケージ Python の依存関係インストール:
+Python パッケージの依存関係インストール:
 
 ```sh
-pip install "neco-quotient-certificate==0.2.0"
+pip install -e packages/python/adapter
 ```
 
 比較テストの実行コマンド:
@@ -107,16 +107,24 @@ python3 verification/declaration/signature_admission_compare.py --languages lean
 
 ### 入力形式
 
-オプション `--batch` の指定時は 1 行 1 JSON、非指定時は全体で 1 JSON を標準入力から読み込みます。この JSON は次の 2 フィールドを持ちます。
+オプション `--batch` の指定時は 1 行 1 JSON、非指定時は全体で 1 JSON を標準入力から読み込みます。この JSON は次のフィールドを持ちます。
 
-- `exchange`: `ncoh-checked-generation@5` の JSON
+- `exchange`: `ncoh-checked-generation@5` の JSON の文字列
 - `expected_basis`: 期待する識別値と観測関数族を持つ値
+- `mode`: 任意。既定の `"admission"` ( 受け入れ検証のみ ) または `"propagation"` ( 受け入れ検証とコード生成の失敗伝播を併せて返す )
 
-合成を含まない入力では、問題ダイジェストフィールドに `null` を指定します。
+合成を省略する入力では、次のフィールドに `null` を指定します。
+
+- `basis.problem_sha256`
+- `basis.observations_sha256`
+- `expected_basis.observations`
 
 ### 出力形式
 
-標準出力に、結果を 1 行に 1 つの JSON 値として出力します。
+標準出力に、結果を 1 行に 1 つの JSON 値として出力します。実行モードやエラーに応じた追加の出力形式は次のとおりです。
+
+- 伝播モード: 受け入れ結果 `admission` と境界結果 `boundaries` を含むオブジェクト
+- バッチ実行時の例外: `error` フィールドを持つオブジェクト
 
 出力種別:
 

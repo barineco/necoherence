@@ -5,9 +5,19 @@ package necoherence.semantic;
 
 import static necoherence.semantic.SemanticValues.*;
 import static necoherence.semantic.SemanticGeneration.*;
-import java.util.*;
+import java.io.ByteArrayOutputStream;
 import java.math.BigInteger;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.*;
 import java.util.function.*;
+import java.util.zip.CRC32;
+import java.util.zip.DataFormatException;
+import java.util.zip.Inflater;
 import necoherence.composition.SemanticExecution;
 import necoherence.composition.SignatureCompositionWire;
 import necoherence.composition.SemanticComposition.Prepared;
@@ -17,6 +27,19 @@ import necoherence.semantic.SemanticTypes.IntegerShape;
 import necoherence.semantic.SemanticTypes.StringShape;
 import necoherence.semantic.SemanticTypes.TypeShape;
 import necoherence.semantic.SemanticTypes.VersionedSemanticProfile;
+import neco.quotient.Certificate;
+import neco.quotient.Checked;
+import neco.quotient.DigestScope;
+import neco.quotient.DuplicateRule;
+import neco.quotient.Expected;
+import neco.quotient.Mismatch;
+import neco.quotient.ProjectionDigest;
+import neco.quotient.ResidualSet;
+import neco.quotient.Result;
+import neco.quotient.Rule;
+import neco.quotient.RuleEntry;
+import neco.quotient.RuleTable;
+import neco.quotient.SourceRef;
 
 /** Checked admission of opaque type identities and value contracts. */
 public final class TypeSignatures {
@@ -32,6 +55,10 @@ public final class TypeSignatures {
             }
             catch(GenerationFailure failure) { throw failure; }
             catch(WireException failure) { throw new GenerationFailure(failure.failure().path(),failure.failure().toString(),failure.failure()); }
+        }
+        public static TypeSignatureLibrary ofChecked(CheckedGeneration checked) throws GenerationFailure {
+            Objects.requireNonNull(checked, "checked");
+            return new TypeSignatureLibrary(checkLibrary(f(checked.input, "signatures")));
         }
         private WireValue value() { return checked.value(); }
         public String encode() { return encodeWire(value()); }
@@ -547,4 +574,520 @@ SignatureGenerationInput schema:=ncoh-checked-generation@5;basis:SignatureGenera
     public static List<WireValue> annotations(CheckedGeneration checked,WireValue target) { return annotations(checked).stream().filter(v->f(v,"target").equals(target)).toList(); }
     /** Parses exact wire JSON without numeric conversion. */
     public static WireValue parseWire(String text) { return readJson(text); }
+
+    public static final String MATERIALIZATION_SCOPE_SCHEMA = "ncoh-materialization-scope@1";
+    private static final String MATERIALIZATION_RULE = "ncoh-materialization-scope@1";
+    private static final String MATERIALIZATION_PROVENANCE = "admit_materialization_requirement";
+
+    public enum DefinitionKind {
+        VALUE, MESSAGE, OPERATION, SYMBOL
+    }
+
+    public record MaterializedDefinition(String definitionId, String wireIdentity, DefinitionKind kind) {}
+
+    public sealed interface MaterializationLookup<T> permits Materialized, NotMaterialized, UnknownTarget {}
+
+    public record Materialized<T>(T value) implements MaterializationLookup<T> {}
+
+    public record NotMaterialized<T>(String targetRef, String materializedScopeDigest) implements MaterializationLookup<T> {}
+
+    public record UnknownTarget<T>(String targetRef) implements MaterializationLookup<T> {}
+
+    public record MaterializationManifest(List<String> definitions, List<String> entrypoints, List<String> publicTypes, List<String> types) {
+        public MaterializationManifest {
+            definitions = List.copyOf(Objects.requireNonNull(definitions, "definitions"));
+            entrypoints = List.copyOf(Objects.requireNonNull(entrypoints, "entrypoints"));
+            publicTypes = List.copyOf(Objects.requireNonNull(publicTypes, "publicTypes"));
+            types = List.copyOf(Objects.requireNonNull(types, "types"));
+        }
+
+        public static MaterializationManifest canonical(List<String> definitions, List<String> entrypoints, List<String> publicTypes, List<String> types) {
+            return new MaterializationManifest(
+                List.copyOf(Objects.requireNonNull(definitions, "definitions")).stream().distinct().sorted(TEXT_ORDER).toList(),
+                List.copyOf(Objects.requireNonNull(entrypoints, "entrypoints")).stream().distinct().sorted(TEXT_ORDER).toList(),
+                List.copyOf(Objects.requireNonNull(publicTypes, "publicTypes")).stream().distinct().sorted(TEXT_ORDER).toList(),
+                List.copyOf(Objects.requireNonNull(types, "types")).stream().distinct().sorted(TEXT_ORDER).toList()
+            );
+        }
+    }
+
+    public static String materializedScopeDigest(MaterializationManifest manifest) {
+        MaterializationManifest c = MaterializationManifest.canonical(
+            manifest.definitions(), manifest.entrypoints(), manifest.publicTypes(), manifest.types());
+        WireValue wire = obj(
+            "definitions", arr(c.definitions().stream().map(SemanticValues::str).toList()),
+            "entrypoints", arr(c.entrypoints().stream().map(SemanticValues::str).toList()),
+            "public_types", arr(c.publicTypes().stream().map(SemanticValues::str).toList()),
+            "schema", str(MATERIALIZATION_SCOPE_SCHEMA),
+            "types", arr(c.types().stream().map(SemanticValues::str).toList())
+        );
+        return hash(wire);
+    }
+
+    public static String canonicalBasisDigest(WireValue basis) throws GenerationFailure {
+        return hash(decodeBasis(basis, "$.basis"));
+    }
+
+    public record MaterializationRequirement(WireValue basis, String materializedScopeDigest) {
+        public MaterializationRequirement {
+            Objects.requireNonNull(basis, "basis");
+            Objects.requireNonNull(materializedScopeDigest, "materializedScopeDigest");
+            try {
+                basis = decodeBasis(basis, "$.basis");
+            } catch (GenerationFailure failure) {
+                throw new IllegalArgumentException(failure);
+            }
+        }
+    }
+
+    public static final class MaterializationRequirementMismatch extends Exception {
+        private static final long serialVersionUID = 1L;
+        private final transient MaterializationRequirement held;
+        private final transient MaterializationRequirement required;
+        private final transient Mismatch<String> mismatch;
+
+        public MaterializationRequirementMismatch(MaterializationRequirement held, MaterializationRequirement required, Mismatch<String> mismatch) {
+            super(mismatch.toString());
+            this.held = held;
+            this.required = required;
+            this.mismatch = mismatch;
+        }
+
+        public MaterializationRequirement held() { return held; }
+        public MaterializationRequirement required() { return required; }
+        public Mismatch<String> mismatch() { return mismatch; }
+    }
+
+    public record MaterializationScopeEvidence(WireValue admittedBasis, MaterializationManifest manifest) {}
+
+    public static final class CheckedMaterializationScope {
+        private final MaterializationRequirement requirement;
+        private final Checked<String, String, MaterializationRequirement, Void, Void, MaterializationScopeEvidence> admission;
+
+        private CheckedMaterializationScope(
+            MaterializationRequirement requirement,
+            Checked<String, String, MaterializationRequirement, Void, Void, MaterializationScopeEvidence> admission
+        ) {
+            this.requirement = Objects.requireNonNull(requirement, "requirement");
+            this.admission = Objects.requireNonNull(admission, "admission");
+        }
+
+        public MaterializationRequirement requirement() {
+            return requirement;
+        }
+
+        public Checked<String, String, MaterializationRequirement, Void, Void, MaterializationScopeEvidence> admission() {
+            return admission;
+        }
+
+        public MaterializationManifest manifest() {
+            return admission.certificate().evidence().manifest();
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            return other instanceof CheckedMaterializationScope scope
+                && requirement.equals(scope.requirement)
+                && admission.equals(scope.admission);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(requirement, admission);
+        }
+
+        @Override
+        public String toString() {
+            return "CheckedMaterializationScope[requirement=" + requirement + ", admission=" + admission + "]";
+        }
+    }
+
+    private static Map<String, ProjectionDigest> materializationDigests(WireValue basis, String scopeDigest) {
+        Map<String, ProjectionDigest> digests = new LinkedHashMap<>();
+        DigestScope scope = new DigestScope.CrossLanguage("sha256");
+        digests.put("basis", new ProjectionDigest(hash(basis), scope));
+        digests.put("graph", new ProjectionDigest(s(f(basis, "graph_sha256")), scope));
+        digests.put("materialized_scope", new ProjectionDigest(scopeDigest, scope));
+        return Collections.unmodifiableMap(digests);
+    }
+
+    private static final RuleTable<String, String, MaterializationRequirement, Void, MaterializationScopeEvidence> MATERIALIZATION_TABLE = materializationTable();
+
+    private static RuleTable<String, String, MaterializationRequirement, Void, MaterializationScopeEvidence> materializationTable() {
+        Rule<String, String, MaterializationRequirement, Void, MaterializationScopeEvidence> rule =
+            (source, coordinate, observations, evidence) ->
+                materializationDigests(evidence.admittedBasis(), materializedScopeDigest(evidence.manifest()));
+        Result<RuleTable<String, String, MaterializationRequirement, Void, MaterializationScopeEvidence>, DuplicateRule> built =
+            RuleTable.of(List.of(new RuleEntry<>(MATERIALIZATION_RULE, rule)));
+        if (built instanceof Result.Accepted<RuleTable<String, String, MaterializationRequirement, Void, MaterializationScopeEvidence>, DuplicateRule>(var table)) {
+            return table;
+        }
+        throw new IllegalStateException("duplicate materialization rule");
+    }
+
+    public static CheckedMaterializationScope admitMaterializationRequirement(
+        CheckedGeneration checkedGeneration,
+        MaterializationRequirement held,
+        MaterializationManifest manifest,
+        MaterializationRequirement expected
+    ) throws MaterializationRequirementMismatch {
+        Objects.requireNonNull(checkedGeneration, "checkedGeneration");
+        Objects.requireNonNull(held, "held");
+        Objects.requireNonNull(manifest, "manifest");
+        Objects.requireNonNull(expected, "expected");
+        WireValue admittedBasis = checkedGeneration.basis().value;
+        MaterializationManifest canonicalManifest = MaterializationManifest.canonical(
+            manifest.definitions(), manifest.entrypoints(), manifest.publicTypes(), manifest.types());
+        Certificate<String, String, MaterializationRequirement, Void, Void, MaterializationScopeEvidence> certificate =
+            new Certificate<>(
+                MATERIALIZATION_RULE,
+                new SourceRef<>(s(f(held.basis(), "library_identity")), s(f(held.basis(), "library_revision"))),
+                held,
+                materializationDigests(held.basis(), held.materializedScopeDigest()),
+                ResidualSet.<Void>of(List.of()),
+                null,
+                new MaterializationScopeEvidence(admittedBasis, canonicalManifest)
+            );
+        Expected<String, String, MaterializationRequirement, Void, Void> expectation =
+            new Expected<>(
+                MATERIALIZATION_RULE,
+                new SourceRef<>(s(f(expected.basis(), "library_identity")), s(f(expected.basis(), "library_revision"))),
+                expected,
+                null,
+                ResidualSet.<Void>of(List.of())
+            );
+        Result<Checked<String, String, MaterializationRequirement, Void, Void, MaterializationScopeEvidence>, Mismatch<String>> result =
+            Checked.admit(MATERIALIZATION_TABLE, certificate, expectation, MATERIALIZATION_PROVENANCE);
+        if (result instanceof Result.Rejected<Checked<String, String, MaterializationRequirement, Void, Void, MaterializationScopeEvidence>, Mismatch<String>>(var mismatch)) {
+            throw new MaterializationRequirementMismatch(held, expected, mismatch);
+        }
+        return new CheckedMaterializationScope(
+            expected,
+            ((Result.Accepted<Checked<String, String, MaterializationRequirement, Void, Void, MaterializationScopeEvidence>, Mismatch<String>>) result).value()
+        );
+    }
+
+    public static final int DEFAULT_MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024;
+
+    public static final class GenerationBasisMismatch extends Exception {
+        private static final long serialVersionUID = 1L;
+        private final transient GenerationBasis held;
+        private final transient GenerationBasis required;
+
+        public GenerationBasisMismatch(GenerationBasis held, GenerationBasis required) {
+            super("generation basis mismatch");
+            this.held = Objects.requireNonNull(held, "held");
+            this.required = Objects.requireNonNull(required, "required");
+        }
+
+        public GenerationBasis held() {
+            return held;
+        }
+
+        public GenerationBasis required() {
+            return required;
+        }
+    }
+
+    public static final class CompressedGraphFailure extends Exception {
+        private static final long serialVersionUID = 1L;
+
+        public enum Kind {
+            ASSET_DIGEST_MISMATCH,
+            DECOMPRESSION,
+            SIZE_LIMIT_EXCEEDED,
+            INVALID_UTF8,
+            GENERATION
+        }
+
+        private final Kind kind;
+        private final String expectedDigest;
+        private final String actualDigest;
+        private final String detail;
+        private final long limit;
+        private final long observed;
+        private final transient GenerationFailure generationFailure;
+
+        private CompressedGraphFailure(
+            Kind kind,
+            String message,
+            String expectedDigest,
+            String actualDigest,
+            String detail,
+            long limit,
+            long observed,
+            GenerationFailure generationFailure
+        ) {
+            super(message, generationFailure);
+            this.kind = Objects.requireNonNull(kind, "kind");
+            this.expectedDigest = expectedDigest;
+            this.actualDigest = actualDigest;
+            this.detail = detail;
+            this.limit = limit;
+            this.observed = observed;
+            this.generationFailure = generationFailure;
+        }
+
+        public static CompressedGraphFailure assetDigestMismatch(String expected, String actual) {
+            return new CompressedGraphFailure(
+                Kind.ASSET_DIGEST_MISMATCH,
+                "asset digest mismatch: expected " + expected + ", actual " + actual,
+                Objects.requireNonNull(expected, "expected"),
+                Objects.requireNonNull(actual, "actual"),
+                null,
+                -1L,
+                -1L,
+                null
+            );
+        }
+
+        public static CompressedGraphFailure decompression(String detail) {
+            return new CompressedGraphFailure(
+                Kind.DECOMPRESSION,
+                "decompression failure: " + detail,
+                null,
+                null,
+                Objects.requireNonNull(detail, "detail"),
+                -1L,
+                -1L,
+                null
+            );
+        }
+
+        public static CompressedGraphFailure sizeLimitExceeded(long limit, long observed) {
+            return new CompressedGraphFailure(
+                Kind.SIZE_LIMIT_EXCEEDED,
+                "size limit exceeded: limit " + limit + ", observed " + observed,
+                null,
+                null,
+                null,
+                limit,
+                observed,
+                null
+            );
+        }
+
+        public static CompressedGraphFailure invalidUtf8(String detail) {
+            return new CompressedGraphFailure(
+                Kind.INVALID_UTF8,
+                "invalid utf-8: " + detail,
+                null,
+                null,
+                Objects.requireNonNull(detail, "detail"),
+                -1L,
+                -1L,
+                null
+            );
+        }
+
+        public static CompressedGraphFailure generation(GenerationFailure failure) {
+            Objects.requireNonNull(failure, "failure");
+            return new CompressedGraphFailure(
+                Kind.GENERATION,
+                failure.getMessage(),
+                null,
+                null,
+                failure.condition(),
+                -1L,
+                -1L,
+                failure
+            );
+        }
+
+        public Kind kind() {
+            return kind;
+        }
+
+        public String expectedDigest() {
+            return expectedDigest;
+        }
+
+        public String actualDigest() {
+            return actualDigest;
+        }
+
+        public String detail() {
+            return detail;
+        }
+
+        public long limit() {
+            return limit;
+        }
+
+        public long observed() {
+            return observed;
+        }
+
+        public GenerationFailure generationFailure() {
+            return generationFailure;
+        }
+    }
+
+    public static String compressedGraphSha256(byte[] compressedBytes) {
+        Objects.requireNonNull(compressedBytes, "compressedBytes");
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(compressedBytes));
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException(impossible);
+        }
+    }
+
+    private static int readU16Le(byte[] data, int pos) throws CompressedGraphFailure {
+        if (pos + 2 > data.length) {
+            throw CompressedGraphFailure.decompression("unexpected end of gzip input");
+        }
+        return (data[pos] & 0xFF) | ((data[pos + 1] & 0xFF) << 8);
+    }
+
+    private static long readU32Le(byte[] data, int pos) throws CompressedGraphFailure {
+        if (pos + 4 > data.length) {
+            throw CompressedGraphFailure.decompression("unexpected end of gzip input");
+        }
+        return (data[pos] & 0xFFL)
+            | ((data[pos + 1] & 0xFFL) << 8)
+            | ((data[pos + 2] & 0xFFL) << 16)
+            | ((data[pos + 3] & 0xFFL) << 24);
+    }
+
+    public static byte[] gunzipSingleMember(byte[] compressedBytes, int maxBytes) throws CompressedGraphFailure {
+        Objects.requireNonNull(compressedBytes, "compressedBytes");
+        if (maxBytes < 0) {
+            throw CompressedGraphFailure.decompression("negative maxBytes");
+        }
+        int len = compressedBytes.length;
+        if (len < 18) {
+            throw CompressedGraphFailure.decompression("gzip input too short");
+        }
+        if ((compressedBytes[0] & 0xFF) != 0x1F || (compressedBytes[1] & 0xFF) != 0x8B) {
+            throw CompressedGraphFailure.decompression("invalid gzip magic");
+        }
+        if ((compressedBytes[2] & 0xFF) != 8) {
+            throw CompressedGraphFailure.decompression("unsupported gzip compression method");
+        }
+        int flg = compressedBytes[3] & 0xFF;
+        if ((flg & 0xE0) != 0) {
+            throw CompressedGraphFailure.decompression("reserved gzip header flags set");
+        }
+        int pos = 10;
+        if ((flg & 0x04) != 0) {
+            int xlen = readU16Le(compressedBytes, pos);
+            pos += 2 + xlen;
+            if (pos > len) {
+                throw CompressedGraphFailure.decompression("truncated gzip extra field");
+            }
+        }
+        if ((flg & 0x08) != 0) {
+            while (pos < len && compressedBytes[pos] != 0) {
+                pos += 1;
+            }
+            if (pos >= len) {
+                throw CompressedGraphFailure.decompression("unterminated gzip filename");
+            }
+            pos += 1;
+        }
+        if ((flg & 0x10) != 0) {
+            while (pos < len && compressedBytes[pos] != 0) {
+                pos += 1;
+            }
+            if (pos >= len) {
+                throw CompressedGraphFailure.decompression("unterminated gzip comment");
+            }
+            pos += 1;
+        }
+        if ((flg & 0x02) != 0) {
+            CRC32 hcrc = new CRC32();
+            hcrc.update(compressedBytes, 0, pos);
+            int expectedHcrc = (int) (hcrc.getValue() & 0xFFFFL);
+            int observedHcrc = readU16Le(compressedBytes, pos);
+            if (observedHcrc != expectedHcrc) {
+                throw CompressedGraphFailure.decompression("gzip header crc16 mismatch");
+            }
+            pos += 2;
+        }
+
+        Inflater inflater = new Inflater(true);
+        try {
+            inflater.setInput(compressedBytes, pos, len - pos);
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            CRC32 crc = new CRC32();
+            byte[] buf = new byte[8192];
+            long total = 0L;
+            while (!inflater.finished()) {
+                int cap = (int) Math.min(buf.length, Math.max(1L, (maxBytes - total) + 1L));
+                int written = inflater.inflate(buf, 0, cap);
+                if (written > 0) {
+                    if (total + written > maxBytes) {
+                        throw CompressedGraphFailure.sizeLimitExceeded(maxBytes, maxBytes + 1L);
+                    }
+                    out.write(buf, 0, written);
+                    crc.update(buf, 0, written);
+                    total += written;
+                } else if (!inflater.finished()) {
+                    if (inflater.needsInput() || inflater.needsDictionary()) {
+                        throw CompressedGraphFailure.decompression("truncated deflate stream");
+                    }
+                }
+            }
+            int remaining = inflater.getRemaining();
+            if (remaining < 8) {
+                throw CompressedGraphFailure.decompression("truncated gzip trailer");
+            }
+            if (remaining > 8) {
+                throw CompressedGraphFailure.decompression("trailing bytes or multi-member gzip stream rejected");
+            }
+            int trailerPos = len - 8;
+            long expectedCrc = readU32Le(compressedBytes, trailerPos);
+            long expectedIsize = readU32Le(compressedBytes, trailerPos + 4);
+            if (crc.getValue() != expectedCrc) {
+                throw CompressedGraphFailure.decompression("gzip crc32 mismatch");
+            }
+            if ((total & 0xFFFFFFFFL) != expectedIsize) {
+                throw CompressedGraphFailure.decompression("gzip isize mismatch");
+            }
+            return out.toByteArray();
+        } catch (DataFormatException error) {
+            throw CompressedGraphFailure.decompression(error.getMessage() == null ? "invalid deflate stream" : error.getMessage());
+        } finally {
+            inflater.end();
+        }
+    }
+
+    public static CheckedGeneration admitCompressedGeneration(
+        GenerationBasis expected,
+        String expectedAssetSha256,
+        byte[] compressedBytes
+    ) throws CompressedGraphFailure {
+        return admitCompressedGeneration(expected, expectedAssetSha256, compressedBytes, DEFAULT_MAX_DECOMPRESSED_BYTES);
+    }
+
+    public static CheckedGeneration admitCompressedGeneration(
+        GenerationBasis expected,
+        String expectedAssetSha256,
+        byte[] compressedBytes,
+        int maxBytes
+    ) throws CompressedGraphFailure {
+        Objects.requireNonNull(expected, "expected");
+        Objects.requireNonNull(expectedAssetSha256, "expectedAssetSha256");
+        Objects.requireNonNull(compressedBytes, "compressedBytes");
+        String actual = compressedGraphSha256(compressedBytes);
+        if (!actual.equals(expectedAssetSha256)) {
+            throw CompressedGraphFailure.assetDigestMismatch(expectedAssetSha256, actual);
+        }
+        byte[] raw = gunzipSingleMember(compressedBytes, maxBytes);
+        String text;
+        try {
+            text = StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(raw))
+                .toString();
+        } catch (CharacterCodingException error) {
+            throw CompressedGraphFailure.invalidUtf8(error.getMessage() == null ? "invalid utf-8" : error.getMessage());
+        }
+        try {
+            return admitGeneration(expected, text);
+        } catch (GenerationFailure failure) {
+            throw CompressedGraphFailure.generation(failure);
+        }
+    }
 }

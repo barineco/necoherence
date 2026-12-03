@@ -254,11 +254,11 @@ pub(super) fn render(output: &mut String, context: &CheckedSignatureGeneration) 
     }
     output.push_str("}\n");
     output.push_str("pub enum RunProgress<'r,'g>{Completed(Result,necoherence::network_effect::NetworkState),Pending(execution::Execution<'r,'g>,execution::NetworkInstruction)}\n");
-    output.push_str("#[derive(Clone,Debug,PartialEq)] pub enum PrepareFailure{Preparation(CompositionInputFailure),CompositionAbsent}\n");
+    output.push_str("#[derive(Clone,Debug,PartialEq)] pub enum PrepareFailure{Preparation(CompositionInputFailure),CompositionAbsent,BasisMismatch(rt::GenerationBasisMismatch)}\n");
     output.push_str(
         "pub struct Prepared<'g>{run:execution::PreparedRun<'g>,graph:Rc<SemanticGraph>}\n",
     );
-    output.push_str("pub fn prepare(generation:&necoherence::signature_admission::CheckedSignatureGeneration)->std::result::Result<Prepared<'_>,PrepareFailure>{let admission=generation.prepare_admission().map_err(PrepareFailure::Preparation)?.ok_or(PrepareFailure::CompositionAbsent)?;Ok(Prepared{run:execution::PreparedRun::new(admission.admitted()),graph:Rc::new(generation.graph().clone())})}\n");
+    output.push_str("pub fn prepare(generation:&necoherence::signature_admission::CheckedSignatureGeneration)->std::result::Result<Prepared<'_>,PrepareFailure>{let required=super::materialization_requirement().basis;if generation.input().basis!=required{return Err(PrepareFailure::BasisMismatch(rt::GenerationBasisMismatch{held:generation.input().basis.clone(),required}));}let admission=generation.prepare_admission().map_err(PrepareFailure::Preparation)?.ok_or(PrepareFailure::CompositionAbsent)?;Ok(Prepared{run:execution::PreparedRun::new(admission.admitted()),graph:Rc::new(generation.graph().clone())})}\n");
     output.push_str("pub trait Providers:'static{");
     for (index, signature) in problem.signatures.iter().enumerate() {
         let prefix = function_prefix(index);

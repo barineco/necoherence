@@ -248,7 +248,7 @@ def main() -> int:
         java_build = scratch / "java"
         java_build.mkdir()
         if "java" in selected:
-            library = check.os.environ.get("NCOH_JAVA_EXECUTION_CLASSPATH", str(check.ROOT / "packages/java/adapter/build/maven/io/github/barineco/necoherence/0.3.0/necoherence-0.3.0.jar"))
+            library = check.os.environ.get("NCOH_JAVA_EXECUTION_CLASSPATH", str(check.ROOT / "packages/java/adapter/build/maven/io/github/barineco/necoherence/0.4.0/necoherence-0.4.0.jar"))
             quotient_sources = sorted(str(source) for root in (check.NECO_QUOTIENT_JAVA, check.NECO_QUOTIENT_APPLICATION_JAVA, check.NECO_QUOTIENT_RETENTION_JAVA, check.NECO_QUOTIENT_ENCODING_JAVA) for source in Path(root).rglob("*.java"))
             check.command(["javac", "--release", "21", "-cp", library, *check.java_sourcepath(), "-d", str(java_build),
                            str(HERE / "java_driver/NetworkFailureJson.java"), str(HERE / "java_driver/ValueFailureJson.java"),

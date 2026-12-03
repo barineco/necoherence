@@ -48,3 +48,4 @@ export * as semanticResidualRecord from "./semantic_residual_record.js";
 export * as semanticComposition from "./semantic_composition.js";
 export * as semanticExecution from "./semantic_execution.js";
 export * as signatureCompositionWire from "./signature_composition_wire.js";
+export * as generatedRuntime from "./generated_runtime.js";

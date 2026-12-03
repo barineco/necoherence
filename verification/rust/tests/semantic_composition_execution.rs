@@ -640,9 +640,9 @@ fn two_site_generation(mode: necoherence::typed_mapping::BindingMode) -> Signatu
 }
 
 const EXECUTE_ONCE: &str = "#[derive(Debug)] #[allow(dead_code)] enum ExecuteOnce{Execution(necoherence::semantic_execution::RunFailure),Pending}\n\
-#[allow(unused_macros)] macro_rules! execute_once{($($module:ident)::*;$arguments:expr,$providers:expr)=>{{let generation=initialize().unwrap();let prepared=$($module::)*composed::prepare(&generation).unwrap();match $($module::)*composed::run(&prepared,$providers,$arguments,Default::default()){Ok($($module::)*composed::RunProgress::Completed(result,_))=>Ok(result),Ok(_)=>Err(ExecuteOnce::Pending),Err(failure)=>Err(ExecuteOnce::Execution(failure))}}}}";
+#[allow(unused_macros)] macro_rules! execute_once{($($module:ident)::*;$arguments:expr,$providers:expr)=>{{let generation=initialize_from_bytes(include_bytes!(\"../graph.json.gz\")).unwrap();let prepared=$($module::)*composed::prepare(&generation).unwrap();match $($module::)*composed::run(&prepared,$providers,$arguments,Default::default()){Ok($($module::)*composed::RunProgress::Completed(result,_))=>Ok(result),Ok(_)=>Err(ExecuteOnce::Pending),Err(failure)=>Err(ExecuteOnce::Execution(failure))}}}}";
 
-fn compile_and_run(program: &str) -> std::process::Output {
+fn compile_and_run(program: &str, asset: &[u8]) -> std::process::Output {
     static NEXT_PROJECT: AtomicUsize = AtomicUsize::new(0);
     let sequence = NEXT_PROJECT.fetch_add(1, Ordering::Relaxed);
     let project = std::env::temp_dir().join(format!(
@@ -650,6 +650,7 @@ fn compile_and_run(program: &str) -> std::process::Output {
         std::process::id()
     ));
     std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(project.join("graph.json.gz"), asset).unwrap();
     let necoherence_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../packages/rust/adapter")
         .canonicalize()
@@ -685,11 +686,11 @@ fn compile_and_run(program: &str) -> std::process::Output {
         started.elapsed().as_secs_f64()
     );
     println!(
-        "generated_consumer_stdout:\\n{}",
+        "generated_consumer_stdout:\n{}",
         String::from_utf8_lossy(&output.stdout)
     );
     println!(
-        "generated_consumer_stderr:\\n{}",
+        "generated_consumer_stderr:\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(
@@ -708,11 +709,11 @@ fn admitted_presence_guard_uses_declared_native_branches() {
     let document = encode_signature_generation(&input).unwrap();
     let full = render_admitted(&input);
     let fragment = rust_fragment(&input, &document);
-    assert!(full.ends_with(&fragment));
+    assert!(full.primary_source.ends_with(&fragment));
     assert_eq!(fragment, rust_fragment(&input, &document));
     assert!(!fragment.contains("CompositionContinuation"));
     let program = format!(
-        r#"{full}
+        r#"{}
 struct Owner;
 impl composed::Providers for Owner {{
     }}
@@ -724,9 +725,10 @@ fn main() {{
     let null=execute_once!(; composed::Arguments{{argument:Some(rt::Nullable::Null)}},Owner).unwrap();
     assert!(matches!(null,composed::Result::Failure1(Some(rt::Nullable::Null))));
 }}
-"#
+"#,
+        full.primary_source
     );
-    let output = compile_and_run(&program);
+    let output = compile_and_run(&program, &full.compressed_graph);
     assert!(output.status.success());
 }
 
@@ -737,7 +739,7 @@ fn two_recipe_fragments_share_one_native_type_library() {
     let full = render_admitted(&input);
     let fragment_a = rust_fragment(&input, &document);
     let fragment_b = rust_fragment(&input, &document);
-    let types = full.strip_suffix(&fragment_a).unwrap();
+    let types = full.primary_source.strip_suffix(&fragment_a).unwrap();
     let source = format!(
         "{types}\npub mod recipe_a{{use super::*;{fragment_a}}}\npub mod recipe_b{{use super::*;{fragment_b}}}\n\
          struct Host;\n\
@@ -750,7 +752,7 @@ fn two_recipe_fragments_share_one_native_type_library() {
          assert!(matches!(b,recipe_b::composed::Result::Success(_)));}}\n"
     );
     assert_eq!(source.matches("pub struct text").count(), 1);
-    compile_and_run(&source);
+    compile_and_run(&source, &full.compressed_graph);
 }
 
 #[test]
@@ -786,7 +788,10 @@ fn main(){
     assert_eq!(calls.get(),4);
 }
 "#;
-    compile_and_run(&format!("{generated}\n{runner}"));
+    compile_and_run(
+        &format!("{}\n{runner}", generated.primary_source),
+        &generated.compressed_graph,
+    );
 }
 
 #[test]
@@ -822,7 +827,10 @@ fn main(){
     assert_eq!(calls.get(),4);
 }
 "#;
-    compile_and_run(&format!("{generated}\n{runner}"));
+    compile_and_run(
+        &format!("{}\n{runner}", generated.primary_source),
+        &generated.compressed_graph,
+    );
 }
 
 fn recursive_construction_generation() -> SignatureGenerationInput {
@@ -1068,7 +1076,7 @@ impl composed::Providers for Host {
     }
 }
 fn main(){
-    let generation=initialize().unwrap();
+    let generation=initialize_from_bytes(include_bytes!("../graph.json.gz")).unwrap();
     let input=composed::Arguments{
         argument:text("initial text".into()),
         amount:integer(rt::BigInt::parse_bytes(b"900719925474099312345678901234567890",10).unwrap()),
@@ -1091,7 +1099,10 @@ fn main(){
     assert!(matches!(invalid,ExecuteOnce::Execution(necoherence::semantic_execution::RunFailure{cause:necoherence::semantic_execution::ExecutionFailure::Value(necoherence::semantic_execution::ValidationFailure::Value(ref failure)),..}) if failure==&expected));
 }
 "#;
-    compile_and_run(&format!("{generated}\n{runner}"));
+    compile_and_run(
+        &format!("{}\n{runner}", generated.primary_source),
+        &generated.compressed_graph,
+    );
 }
 
 #[test]
@@ -1108,7 +1119,10 @@ fn main(){
     assert!(matches!(rejected,composed::Result::Failure0(None)));
 }
 "#;
-    compile_and_run(&format!("{generated}\n{runner}"));
+    compile_and_run(
+        &format!("{}\n{runner}", generated.primary_source),
+        &generated.compressed_graph,
+    );
 }
 
 fn variant_generation() -> SignatureGenerationInput {
@@ -1199,7 +1213,10 @@ fn main(){
     assert!(matches!(result,composed::Result::Success(composed::Success{result:sealed(_)})));
 }
 "#;
-    compile_and_run(&format!("{generated}\n{runner}"));
+    compile_and_run(
+        &format!("{}\n{runner}", generated.primary_source),
+        &generated.compressed_graph,
+    );
 }
 
 #[test]
@@ -1215,7 +1232,10 @@ fn main(){
     assert!(matches!(result,composed::Result::Success(_)));
 }
 "#;
-    compile_and_run(&format!("{generated}\n{runner}"));
+    compile_and_run(
+        &format!("{}\n{runner}", generated.primary_source),
+        &generated.compressed_graph,
+    );
 }
 
 fn integer_codec_generation() -> SignatureGenerationInput {
@@ -1278,6 +1298,11 @@ fn integer_codec_generation() -> SignatureGenerationInput {
                 enum_values: None,
                 default_value: None,
             }),
+        });
+        declaration.definitions.push(DefinitionInput {
+            id: format!("def_{id}"),
+            wire_identity: format!("Def_{id}"),
+            shape: SignatureDefinitionShape::Value(id.into()),
         });
     }
     declaration.nodes.push(TypeNodeInput {
@@ -1485,8 +1510,8 @@ impl composed::Providers for Host {
 }
 fn read_checked<T:WireValue>(cx:&Context<'_>,value:rt::JsonValue)->Result<T,rt::RuntimeFailure>{cx.checked_for::<T>(value).and_then(|value|T::read_wire(cx,value))}
 fn main(){
-    let generation=initialize().unwrap();
-    let context=Context::new(&generation);
+    let generation=initialize_from_bytes(include_bytes!("../graph.json.gz")).unwrap();
+    let context=initialize(&generation).unwrap();
     let input=composed::Arguments{
         argument:decimal_source{amount:Some(rt::JsonValue::Dec("1e3".into()))},
     };
@@ -1536,7 +1561,10 @@ fn main(){
     ));
 }
 "#;
-    compile_and_run(&format!("{generated}\n{runner}"));
+    compile_and_run(
+        &format!("{}\n{runner}", generated.primary_source),
+        &generated.compressed_graph,
+    );
 }
 
 #[test]
@@ -1556,8 +1584,8 @@ fn read_each(context:&Context<'_>,wire_text:&str)->[Option<rt::BigInt>;5]{
     ]
 }
 fn main(){
-    let generation=initialize().unwrap();
-    let context=Context::new(&generation);
+    let generation=initialize_from_bytes(include_bytes!("../graph.json.gz")).unwrap();
+    let context=initialize(&generation).unwrap();
     let cases:[(&str,[Option<i64>;5]);10]=[
         ("0.0",[Some(0),None,Some(0),None,None]),
         ("-0.0",[Some(0),None,Some(0),None,None]),
@@ -1578,7 +1606,10 @@ fn main(){
     }
 }
 "#;
-    compile_and_run(&format!("{generated}\n{runner}"));
+    compile_and_run(
+        &format!("{}\n{runner}", generated.primary_source),
+        &generated.compressed_graph,
+    );
 }
 
 fn generated_decode_allocations(filler: usize) -> usize {
@@ -1608,8 +1639,8 @@ unsafe impl std::alloc::GlobalAlloc for Counting{
 #[global_allocator]
 static COUNTING:Counting=Counting;
 fn main(){
-    let generation=initialize().unwrap();
-    let context=Context::new(&generation);
+    let generation=initialize_from_bytes(include_bytes!("../graph.json.gz")).unwrap();
+    let context=initialize(&generation).unwrap();
     let reference=graph(&generation).nodes.iter().find(|node|node.reference.definition_name.as_ref()=="text").unwrap().reference.clone();
     let decoded=decode::<text>(&context,&reference,"\"abc\"").unwrap();
     assert!(decoded.0=="abc");
@@ -1622,7 +1653,10 @@ fn main(){
     println!("decode_allocations={}",after-before);
 }
 "#;
-    let output = compile_and_run(&format!("{generated}\n{runner}"));
+    let output = compile_and_run(
+        &format!("{}\n{runner}", generated.primary_source),
+        &generated.compressed_graph,
+    );
     String::from_utf8_lossy(&output.stdout)
         .lines()
         .find_map(|line| line.strip_prefix("decode_allocations="))
@@ -1634,8 +1668,8 @@ fn main(){
 #[test]
 fn generated_code_does_not_scan_graph_nodes_per_validation() {
     let generated = render_admitted(&validate_generation());
-    assert!(!generated.contains("graph.nodes.iter().find("));
-    assert!(!generated.contains("self.graph.nodes.iter()"));
+    assert!(!generated.primary_source.contains("graph.nodes.iter().find("));
+    assert!(!generated.primary_source.contains("self.graph.nodes.iter()"));
 }
 
 #[test]
@@ -1686,7 +1720,10 @@ fn main() {
     }
 }
 "#;
-    compile_and_run(&format!("{generated}\n{runner}"));
+    compile_and_run(
+        &format!("{}\n{runner}", generated.primary_source),
+        &generated.compressed_graph,
+    );
 }
 
 fn refresh_basis(input: &mut SignatureGenerationInput) {
@@ -1809,22 +1846,33 @@ fn admitted_validate_guard_refuses_undefined_meaning_with_origin() {
 }
 
 fn rust_fragment(input: &SignatureGenerationInput, document: &str) -> String {
-    let source = necoherence_generator::renderer::render_signature_exchange_for(
+    let source = necoherence_generator::renderer::render_signature_exchange(
         &necoherence_generator::renderer::Target::Rust,
         &necoherence::type_signatures::ExpectedSignatureBasis::of_input(input),
         document,
+        &necoherence_generator::renderer::RenderOptions {
+            demand: None,
+            graph_asset_name: "graph.json.gz".into(),
+        },
     )
-    .unwrap();
+    .unwrap()
+    .primary_source;
     let start = source.rfind("pub mod composed{").unwrap();
     source[start..].to_owned()
 }
 
-fn render_admitted(input: &SignatureGenerationInput) -> String {
+fn render_admitted(
+    input: &SignatureGenerationInput,
+) -> necoherence_generator::renderer::RenderedArtifacts {
     let document = encode_signature_generation(input).unwrap();
-    necoherence_generator::renderer::render_signature_exchange_for(
+    necoherence_generator::renderer::render_signature_exchange(
         &necoherence_generator::renderer::Target::Rust,
         &necoherence::type_signatures::ExpectedSignatureBasis::of_input(input),
         &document,
+        &necoherence_generator::renderer::RenderOptions {
+            demand: None,
+            graph_asset_name: "graph.json.gz".into(),
+        },
     )
     .unwrap()
 }

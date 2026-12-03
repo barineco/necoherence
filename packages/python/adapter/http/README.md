@@ -2,10 +2,10 @@
 
 [プロジェクトの概要](../../../../README.md)
 
-ネットワーク副作用コマンドを Python で実行する追加アダプターパッケージであり、HTTP クライアントには標準ライブラリを使用します。実行には Python 3.14 以降および `necoherence==0.3.0` が必要です。コアパッケージ ( `necoherence` ) は副作用状態を記録し、本アダプターから渡された I/O 観測結果を受け取って状態機械を更新します。
+ネットワーク副作用コマンドを Python で実行する追加アダプターパッケージであり、HTTP クライアントには標準ライブラリを使用します。実行には Python 3.12 以降および `necoherence==0.4.0` が必要です。コアパッケージ ( `necoherence` ) は副作用状態を記録し、本アダプターから渡された I/O 観測結果を受け取って状態機械を更新します。
 
 ```bash
-python -m pip install necoherence-http-adapter==0.3.0
+python -m pip install necoherence-http-adapter==0.4.0
 ```
 
 ## 使い方

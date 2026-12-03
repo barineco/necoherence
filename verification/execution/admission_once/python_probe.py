@@ -15,6 +15,7 @@ sys.path[:0] = [str(ROOT / "packages/python/adapter/src")]
 
 import neco_quotient_application.application as quotient_application
 import neco_quotient_certificate.admission as quotient_admission
+import necoherence.generated_runtime as generated_runtime
 import necoherence.network_effect as ne
 import necoherence.signature_composition_wire as composition_wire
 import necoherence.type_signatures as type_signatures
@@ -46,16 +47,18 @@ def load(path: Path):
     return module
 
 
-def run_once(module, generation):
-    providers = module.Providers(call0=lambda arguments: module.Outcome0K0(output=arguments.input))
-    result = module.run(generation, providers, module.Arguments(argument=True), ne.empty_network_state())
-    if not isinstance(result, module.RunCompleted):
+def run_once(generation):
+    providers = {"call0": lambda arguments: generation.outcome(0, "success", output=arguments.input)}
+    result = generation.run(providers, generation.arguments(argument=True), ne.empty_network_state())
+    if not isinstance(result, generated_runtime.RunCompleted):
         raise RuntimeError(f"run did not complete: {result!r}")
     return result
 
 
 def main() -> None:
-    module = load(Path(sys.argv[1]))
+    module_path = Path(sys.argv[1])
+    module = load(module_path)
+    asset_bytes = (module_path.parent / module.GRAPH_ASSET_FILE).read_bytes()
     runs = int(sys.argv[2])
     monitoring = sys.monitoring
     tool = 4
@@ -71,13 +74,11 @@ def main() -> None:
     monitoring.use_tool_id(tool, "admission-once-initialization")
     monitoring.register_callback(tool, monitoring.events.PY_START, initialization_started)
     monitoring.set_events(tool, monitoring.events.PY_START)
-    generation = module.initialize()
+    generation = module.initialize_from_bytes(asset_bytes)
     monitoring.set_events(tool, 0)
     monitoring.register_callback(tool, monitoring.events.PY_START, None)
     monitoring.free_tool_id(tool)
-    if isinstance(generation, (module.InitializePreparation, module.InitializeAdmission)):
-        raise RuntimeError(f"initialization failed: {generation!r}")
-    run_once(module, generation)
+    run_once(generation)
 
     monitoring.use_tool_id(tool, "admission-once")
     owners = {function.__code__: name for name, functions in COMPONENTS.items() for function in functions}
@@ -98,7 +99,7 @@ def main() -> None:
     monitoring.register_callback(tool, monitoring.events.INSTRUCTION, instruction)
     monitoring.set_events(tool, monitoring.events.PY_START | monitoring.events.INSTRUCTION)
     for _ in range(runs):
-        run_once(module, generation)
+        run_once(generation)
     monitoring.set_events(tool, 0)
     monitoring.free_tool_id(tool)
 
@@ -107,7 +108,7 @@ def main() -> None:
     for _ in range(runs):
         tracemalloc.reset_peak()
         before, _ = tracemalloc.get_traced_memory()
-        run_once(module, generation)
+        run_once(generation)
         _, highest = tracemalloc.get_traced_memory()
         peak += highest - before
     tracemalloc.stop()

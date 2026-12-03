@@ -4,7 +4,7 @@
 
 このパッケージは、Necoherence の Python 実装です。
 
-- Python 3.14 以降
+- Python 3.12 以降
 
 実行時の依存関係は次の 4 パッケージです。
 
@@ -72,10 +72,12 @@ def decide(expected, sources, trusted, input_bytes, library, entrypoints, type_i
 
 - `basis` の計算: `necoherence.type_signatures.signature_basis`
 - 受け入れ検証: `necoherence.type_signatures.admit_signature_generation`
+- 圧縮ファイルからの受け入れ検証: `necoherence.generated_runtime.admit_compressed_signature_generation` ( 失敗型 `CompressedGraphFailure` )
+- 生成対象範囲の照合: `necoherence.type_signatures.admit_materialization_requirement`
 
-生成識別値 `basis` と受け入れ検証の規則は [docs/generation.md](../../../docs/generation.md) を参照してください。
+生成コードは、利用者が任意の経路で読み込んだ `.graph.json.gz` のバイト列を初期化関数へ一度だけ渡して検証します。生成手順、利用上の利点、および生成識別値 `basis` と受け入れ検証の規則は [docs/generation.md](../../../docs/generation.md) を参照してください。
 
-## 残余の書き出し
+## 残余の記録
 
 関数 `necoherence.semantic_residual_record.encode_semantic_residual` は、値の検証が返した未解決の義務を、`neco-quotient` の正規のバイト列として書き出します。引数として生成の `basis`、型の参照、値、義務の列を受け取ります。記録は `schema`、`basis`、入力、義務の列の 4 つのフィールドを持ち、各フィールドの通信形式は既存の宣言の通信形式と同じです。義務の列は順序と重複によらず同じバイト列になります。
 

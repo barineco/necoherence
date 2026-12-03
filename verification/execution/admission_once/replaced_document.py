@@ -18,12 +18,12 @@ import check as admission_once
 
 EXPECTED_LINES = {
     "rust": re.compile(r"^pub const SIGNATURE_GENERATION_BASIS:&str=.*;$", re.MULTILINE),
-    "python": re.compile(r"^_GENERATION_BASIS = .*$", re.MULTILINE),
-    "typescript": re.compile(r"^export const generationBasis: S\.ExpectedSignatureBasis = .*$", re.MULTILINE),
+    "python": re.compile(r"^SIGNATURE_GENERATION_BASIS_JSON = .*$", re.MULTILINE),
+    "typescript": re.compile(r"^export const generationBasis = .*$", re.MULTILINE),
     "java": re.compile(r"^( *)private static String generationBasisText\(\) \{ return .*$", re.MULTILINE),
-    "gleam": re.compile(r"^const embedded_basis = .*$", re.MULTILINE),
+    "gleam": re.compile(r"^pub const embedded_basis = .*$", re.MULTILINE),
 }
-EXTENSIONS = {"rust": "rs", "python": "py", "typescript": "mts", "java": "java", "gleam": "gleam"}
+EXTENSIONS = {"rust": "rs", "python": "py", "typescript": "mjs", "java": "java", "gleam": "gleam"}
 TARGETS = {
     "rust": ["--target", "rust"],
     "python": ["--target", "python"],
@@ -40,7 +40,7 @@ def documents() -> tuple[str, str]:
     return values["pure_padded_0"], values["pure_padded_1"]
 
 
-def artifact(language: str, original: str, replacement: str, scratch: Path) -> str:
+def artifact(language: str, original: str, replacement: str, scratch: Path) -> tuple[str, Path]:
     extension = EXTENSIONS[language]
     legitimate, replaced = scratch / f"legitimate.{extension}", scratch / f"replaced.{extension}"
     admission_once.render(TARGETS[language], original, legitimate)
@@ -55,13 +55,15 @@ def artifact(language: str, original: str, replacement: str, scratch: Path) -> s
     source, count = EXPECTED_LINES[language].subn(lambda _: line, replaced.read_text(encoding="utf-8"))
     if count != 1:
         raise RuntimeError(f"{language}: the embedded expected basis appears {count} times")
-    return source
+    return source, replaced.with_name(f"{replaced.stem}.graph.json.gz")
 
 
 RUST_MAIN = """
 fn main() {
-    match initialize() {
-        Err(necoherence::semantic_exchange::GenerationFailure::Admission(failure)) => match *failure {
+    match initialize_from_bytes(include_bytes!("../replaced.graph.json.gz")) {
+        Err(necoherence::compressed_graph::CompressedGraphFailure::Generation(
+            necoherence::semantic_exchange::GenerationFailure::Admission(failure),
+        )) => match *failure {
             necoherence::signature_admission::AdmissionFailure::Certificate(mismatch) => println!("{mismatch}"),
             other => println!("admission {other:?}"),
         },
@@ -72,23 +74,33 @@ fn main() {
 """
 
 PYTHON_MAIN = """
+from pathlib import Path
 import neco_quotient_certificate as quotient
-generation = initialize()
-if isinstance(generation, InitializeAdmission) and isinstance(generation.failure, _admission.Certificate):
-    mismatch = generation.failure.cause
-    failed = [condition.value for condition in quotient.Condition if isinstance(mismatch.status_at(condition), quotient.Mismatched)]
-    print("admit failed at " + ", ".join(failed))
-else:
-    print(f"other {generation!r}")
+import necoherence.generated_runtime as _gr_check
+import necoherence.type_signatures as _ts_check
+try:
+    generation = initialize_from_bytes(Path(__file__).with_name("replaced.graph.json.gz").read_bytes())
+    print(f"admitted {generation!r}")
+except _gr_check.CompressedGenerationFailure as err:
+    if isinstance(err.cause, _ts_check.Certificate):
+        mismatch = err.cause.cause
+        failed = [condition.value for condition in quotient.Condition if isinstance(mismatch.status_at(condition), quotient.Mismatched)]
+        print("admit failed at " + ", ".join(failed))
+    else:
+        print(f"other {err.cause!r}")
 """
 
 
 TYPESCRIPT_MAIN = """
-import { initialize } from "./replaced.mts";
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { initializeFromBytes, graphAssetFile } from "./replaced.mjs";
 const CONDITIONS = ["decode", "source", "coordinate", "observations", "digest", "residual"] as const;
-const result = initialize();
-if (result.tag === "Failed" && result.failure.tag === "Certificate") {
-  const mismatch = result.failure.value;
+const here = dirname(fileURLToPath(import.meta.url));
+const result = initializeFromBytes(new Uint8Array(readFileSync(resolve(here, graphAssetFile))));
+if (result.tag === "Failed" && result.failure.tag === "Admission" && result.failure.failure.tag === "Certificate") {
+  const mismatch = result.failure.failure.value;
   console.log("admit failed at " + CONDITIONS.filter(condition => mismatch.statusAt(condition).kind === "mismatched").join(", "));
 } else {
   console.log(`other ${JSON.stringify(result.tag === "Failed" ? result.failure : result.tag)}`);
@@ -96,31 +108,39 @@ if (result.tag === "Failed" && result.failure.tag === "Certificate") {
 """
 
 JAVA_MAIN = """
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import necoherence.semantic.TypeSignatures;
 
 public final class ReplacedMain {
-    public static void main(String[] arguments) {
-        var result = GeneratedProbe.initialize();
-        if (result instanceof GeneratedProbe.InitializeRejected rejected && rejected.failure().mismatch() != null) {
-            var mismatch = rejected.failure().mismatch();
-            List<String> failed = new ArrayList<>();
-            for (neco.quotient.Condition condition : neco.quotient.Condition.values())
-                if (mismatch.statusAt(condition) instanceof neco.quotient.Status.Mismatched<?>) failed.add(condition.name().toLowerCase(java.util.Locale.ROOT));
-            System.out.println("admit failed at " + String.join(", ", failed));
-        } else {
+    public static void main(String[] arguments) throws Exception {
+        try {
+            var result = GeneratedProbe.initializeFromBytes(Files.readAllBytes(Path.of(arguments[0])));
             System.out.println("other " + result);
+        } catch (TypeSignatures.CompressedGraphFailure err) {
+            if (err.generationFailure() != null && err.generationFailure().mismatch() != null) {
+                var mismatch = err.generationFailure().mismatch();
+                List<String> failed = new ArrayList<>();
+                for (neco.quotient.Condition condition : neco.quotient.Condition.values())
+                    if (mismatch.statusAt(condition) instanceof neco.quotient.Status.Mismatched<?>) failed.add(condition.name().toLowerCase(java.util.Locale.ROOT));
+                System.out.println("admit failed at " + String.join(", ", failed));
+            } else {
+                System.out.println("other " + err);
+            }
         }
     }
 }
 """
 
 GLEAM_MAIN = """-module(replaced_main).
--export([main/0]).
+-export([main/1]).
 
-main() ->
-    case generated_probe:initialize() of
-        {error, {certificate, Mismatch}} ->
+main([AssetPath]) ->
+    {ok, Bytes} = file:read_file(AssetPath),
+    case generated_probe:initialize_from_bytes(Bytes) of
+        {error, {admission, {certificate, Mismatch}}} ->
             Failed = [atom_to_list(Condition) || Condition <- [decode, source, coordinate, observations, digest, residual],
                       'neco_quotient_certificate@failure':mismatch_status_at(Mismatch, Condition) =:= mismatched],
             io:format("admit failed at ~s~n", [lists:join(", ", Failed)]);
@@ -130,16 +150,16 @@ main() ->
 """
 
 
-def typescript_initialize(source: str, scratch: Path) -> str:
-    (scratch / "replaced.mts").write_text(source, encoding="utf-8")
+def typescript_initialize(source: str, asset: Path, scratch: Path) -> str:
+    (scratch / "replaced.mjs").write_text(source, encoding="utf-8")
     (scratch / "replaced_main.mts").write_text(TYPESCRIPT_MAIN, encoding="utf-8")
     return admission_once.command(["node", "--import", "tsx", str(scratch / "replaced_main.mts")],
                                   cwd=admission_once.ROOT / "packages/typescript/adapter").strip()
 
 
-def java_initialize(source: str, scratch: Path) -> str:
+def java_initialize(source: str, asset: Path, scratch: Path) -> str:
     library = Path(os.environ.get("NCOH_JAVA_EXECUTION_CLASSPATH", admission_once.ROOT /
-                                  "packages/java/adapter/build/maven/io/github/barineco/necoherence/0.3.0/necoherence-0.3.0.jar"))
+                                  "packages/java/adapter/build/maven/io/github/barineco/necoherence/0.4.0/necoherence-0.4.0.jar"))
     sources, classes = scratch / "sources", scratch / "classes"
     sources.mkdir()
     (sources / "GeneratedProbe.java").write_text(source, encoding="utf-8")
@@ -147,10 +167,10 @@ def java_initialize(source: str, scratch: Path) -> str:
     quotient_sources = sorted(str(source) for root in (os.environ["NCOH_NECO_QUOTIENT_JAVA"], os.environ["NCOH_NECO_QUOTIENT_APPLICATION_JAVA"], os.environ["NCOH_NECO_QUOTIENT_RETENTION_JAVA"], os.environ["NCOH_NECO_QUOTIENT_ENCODING_JAVA"]) for source in Path(root).rglob("*.java"))
     admission_once.command(["javac", "--release", "21", "-cp", str(library), "-d", str(classes),
                             str(sources / "GeneratedProbe.java"), str(sources / "ReplacedMain.java"), *quotient_sources])
-    return admission_once.command(["java", "-cp", os.pathsep.join((str(classes), str(library))), "ReplacedMain"]).strip()
+    return admission_once.command(["java", "-cp", os.pathsep.join((str(classes), str(library))), "ReplacedMain", str(asset)]).strip()
 
 
-def gleam_initialize(source: str) -> str:
+def gleam_initialize(source: str, asset: Path) -> str:
     sys.path.insert(0, str(admission_once.EXECUTION))
     import generated_gleam_driver as gleam_cases
 
@@ -169,16 +189,17 @@ def gleam_initialize(source: str) -> str:
         admission_once.command([os.environ.get("GLEAM", "gleam"), "build"], cwd=project)
         paths = [str(path) for path in (project / "build/dev/erlang").glob("*/ebin")]
         return admission_once.command(["erl", "-noshell", *[argument for path in paths for argument in ("-pa", path)],
-                                       "-eval", "replaced_main:main(), halt()."], cwd=project).strip()
+                                       "-run", "replaced_main", "main", str(asset), "-s", "init", "stop"], cwd=project).strip()
     finally:
         shutil.rmtree(project_root, ignore_errors=True)
 
 
-def rust_initialize(source: str) -> str:
+def rust_initialize(source: str, asset: Path) -> str:
     project = admission_once.EXECUTION / "generated-packages/replaced-document-rust"
     shutil.rmtree(project, ignore_errors=True)
     (project / "src").mkdir(parents=True)
     try:
+        shutil.copy(asset, project / "replaced.graph.json.gz")
         (project / "src/main.rs").write_text(source + RUST_MAIN, encoding="utf-8")
         (project / "Cargo.toml").write_text(
             '[package]\nname="replaced-document"\nversion="0.0.0"\nedition="2021"\n\n[workspace]\n\n'
@@ -189,10 +210,13 @@ def rust_initialize(source: str) -> str:
         shutil.rmtree(project, ignore_errors=True)
 
 
-def python_initialize(source: str, scratch: Path) -> str:
+def python_initialize(source: str, asset: Path, scratch: Path) -> str:
     module = scratch / "replaced_main.py"
     module.write_text(source + PYTHON_MAIN, encoding="utf-8")
-    environment = {**os.environ, "PYTHONPATH": str(admission_once.ROOT / "packages/python/adapter/src")}
+    adapter_src = str(admission_once.ROOT / "packages/python/adapter/src")
+    existing_pythonpath = os.environ.get("PYTHONPATH", "")
+    pythonpath = os.pathsep.join([adapter_src, *(p for p in existing_pythonpath.split(os.pathsep) if p and p != adapter_src)])
+    environment = {**os.environ, "PYTHONPATH": pythonpath}
     return admission_once.command([sys.executable, str(module)], env=environment).strip()
 
 
@@ -202,17 +226,17 @@ def main() -> int:
     for language in sys.argv[1:] or list(EXTENSIONS):
         with tempfile.TemporaryDirectory(prefix=f"ncoh-replaced-document-{language}-") as directory:
             scratch = Path(directory)
-            source = artifact(language, original, replacement, scratch)
+            source, asset = artifact(language, original, replacement, scratch)
             if language == "rust":
-                observed = rust_initialize(source)
+                observed = rust_initialize(source, asset)
             elif language == "python":
-                observed = python_initialize(source, scratch)
+                observed = python_initialize(source, asset, scratch)
             elif language == "typescript":
-                observed = typescript_initialize(source, scratch)
+                observed = typescript_initialize(source, asset, scratch)
             elif language == "java":
-                observed = java_initialize(source, scratch)
+                observed = java_initialize(source, asset, scratch)
             else:
-                observed = gleam_initialize(source)
+                observed = gleam_initialize(source, asset)
         print(json.dumps({"language": language, "initialize": observed}))
         failed = observed.removeprefix("admit failed at ").split(":")[0].split(", ") if observed.startswith("admit failed at ") else []
         if not {"source", "coordinate"} & set(failed):

@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: 2026 barineco
 // SPDX-License-Identifier: AGPL-3.0-only
 
+import { readFileSync } from "node:fs";
 import inspector from "node:inspector";
+import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import * as N from "../../../packages/typescript/adapter/src/network-effect.js";
 
@@ -27,10 +29,11 @@ const session = new inspector.Session();
 session.connect();
 const post = (method: string, parameters?: object): Promise<Any> => new Promise((resolve, reject) => session.post(method, parameters, (error, result) => error ? reject(error) : resolve(result)));
 const G: Any = await import(pathToFileURL(modulePath!).href);
+const assetBytes = new Uint8Array(readFileSync(resolve(dirname(modulePath!), G.graphAssetFile)));
 await post("Profiler.enable");
 await post("Profiler.startPreciseCoverage", { callCount: true, detailed: false });
 await post("Profiler.takePreciseCoverage");
-const initialized = G.initialize();
+const initialized = G.initializeFromBytes(assetBytes);
 const { result: initialization } = await post("Profiler.takePreciseCoverage");
 await post("Profiler.stopPreciseCoverage");
 const init: Record<string, number> = Object.fromEntries(Object.keys(initializationComponents).map(name => [name, 0]));
@@ -41,8 +44,9 @@ for (const script of initialization) {
       if (owners.some(([url, functionName]) => script.url.includes(url) && fn.functionName === functionName)) init[name]! += fn.ranges[0].count;
 }
 if (initialized.tag !== "Initialized") throw new Error(`initialization failed: ${JSON.stringify(initialized.failure)}`);
+const rt = initialized.runtime;
 const runOnce = () => {
-  const result = G.run(initialized.initialized, { call0: () => ({ tag: "Ok", value: { tag: "K0", values: [true] } }) }, { argument0: true }, N.emptyNetworkState());
+  const result = rt.run({ call0: () => ({ tag: "Ok", value: { tag: "K0", values: [true] } }) }, { argument0: true }, N.emptyNetworkState());
   if (result.tag !== "Ok" || result.value.tag !== "Completed") throw new Error(`run did not complete: ${JSON.stringify(result)}`);
   return result;
 };
@@ -65,7 +69,6 @@ for (const script of coverage) {
   }
 }
 
-console.error(JSON.stringify({ calls, init, quantity: quantity / runs }));
 await post("HeapProfiler.enable");
 let second = 0;
 for (let index = 0; index < runs; index++) {

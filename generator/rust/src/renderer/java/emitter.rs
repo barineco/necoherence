@@ -29,20 +29,44 @@ const RESERVED: &[&str] = &[
     "Decoder",
     "Encoder",
     "Codec",
+    "Runtime",
 ];
 
 const HELPERS: &[&str] = &[
-    "  @FunctionalInterface private interface Writer<T> { WireValue write(T value) throws ValueRejection; }",
+    "  @FunctionalInterface private interface Reader<T> { T read(Runtime _rt,necoherence.semantic.Checked checked,WireValue value) throws ValueRejection; }",
+    "  @FunctionalInterface private interface Writer<T> { WireValue write(Runtime _rt,T value) throws ValueRejection; }",
+    "  @FunctionalInterface private interface SlotReader { Object read(Runtime _rt,Slot<WireValue> slot) throws ValueRejection; }",
+    "  @FunctionalInterface private interface ProductFactory<T> { T make(Object[] values,Map<String,WireValue> extra,List<String> order) throws ValueRejection; }",
     "  private static <T> T nonNull(T value,WireValue reference,List<WireValue> path) throws ValueRejection { if(value==null) throw new ValueRejection(reference,path,SimpleValueCondition.NULL_NOT_ALLOWED,List.of(),new NullSlot<>()); if(value instanceof String text) for(int i=0;i<text.length();i++){ char c=text.charAt(i); if(Character.isHighSurrogate(c)){ if(++i==text.length() || !Character.isLowSurrogate(text.charAt(i))) throw new ValueRejection(reference,path,SimpleValueCondition.INVALID_DATA_MODEL,List.of(),new Present<>(new necoherence.semantic.ExactJson.JsonStr(text))); } else if(Character.isLowSurrogate(c)) throw new ValueRejection(reference,path,SimpleValueCondition.INVALID_DATA_MODEL,List.of(),new Present<>(new necoherence.semantic.ExactJson.JsonStr(text))); } return value; }",
     "  private static WireValue parseWire(WireValue reference,String wire) { return SemanticGeneration.readJson(wire); }",
-    "  private static <T> Slot<WireValue> wireSlot(Slot<T> value, Writer<T> writer) throws ValueRejection { if(value instanceof Absent<T>) return new Absent<>(); if(value instanceof NullSlot<T>) return new NullSlot<>(); return new Present<>(writer.write(((Present<T>)value).value())); }",
+    "  private static <T> Slot<WireValue> wireSlot(Runtime _rt,Slot<T> value, Writer<T> writer) throws ValueRejection { if(value instanceof Absent<T>) return new Absent<>(); if(value instanceof NullSlot<T>) return new NullSlot<>(); return new Present<>(writer.write(_rt,((Present<T>)value).value())); }",
     "  private static Slot<WireValue> field(WireValue value) { return value == null ? new Absent<>() : value instanceof NullValue ? new NullSlot<>() : new Present<>(value); }",
     "  private static WireValue scalar(Slot<WireValue> value) { return ((Present<WireValue>)value).value(); }",
     "  private static WireValue tagged(WireValue reference,WireValue value, String tag) throws ValueRejection { ObjectValue object=(ObjectValue)value; WireValue previous=object.get($TAG$); if(previous != null && !new StringValue(tag).equals(previous)) throw new ValueRejection(reference,List.of(SemanticValues.variant(\"Field\",new StringValue($TAG$))),SimpleValueCondition.INVALID_TAG,List.of(),new Present<>(necoherence.semantic.WireJson.fromWire(previous))); if(previous != null) return value; return SemanticValues.withMember($TAG$,tag,value); }",
     "  private static void put(List<Member> fields,String key,Slot<WireValue> value) { if(value instanceof Present<WireValue> present) fields.add(new Member(key,present.value())); else if(value instanceof NullSlot<WireValue>) fields.add(new Member(key,new NullValue())); }",
     "  private static Map<String,WireValue> extras(ObjectValue value,Set<String> known) { Map<String,WireValue> result=new LinkedHashMap<>(); for(Member member:value.members()) if(!known.contains(member.key())) result.put(member.key(),member.value()); return result; }",
     "  private static Map<String,WireValue> copyExtra(Map<String,WireValue> value,Set<String> known,WireValue reference) throws ValueRejection { Map<String,WireValue> result=new LinkedHashMap<>(); for(var entry:nonNull(value,reference,List.of()).entrySet()){ List<WireValue> path=List.of(SemanticValues.variant(\"Field\",new StringValue(entry.getKey()))); WireValue item=nonNull(entry.getValue(),reference,path); if(known.contains(entry.getKey())) throw new ValueRejection(reference,path,new UnexpectedField(entry.getKey()),List.of(),new Present<>(necoherence.semantic.WireJson.fromWire(item))); result.put(entry.getKey(),item); } return Collections.unmodifiableMap(result); }",
-    "  private static WireValue bytesWire(Bytes value) { return $RUNTIME$.CONTEXT.encodeBytes(value); }",
+    "  private static Boolean readSkelBool(WireValue value) { return ((BooleanValue)value).value(); }",
+    "  private static WireValue writeSkelBool(WireValue reference,Boolean value) throws ValueRejection { return new BooleanValue(nonNull(value,reference,List.of())); }",
+    "  private static BigInteger readSkelInt(Runtime _rt,WireValue reference,WireValue value) throws ValueRejection { return _rt.context.integerValue(reference,value); }",
+    "  private static WireValue writeSkelIntNumber(WireValue reference,BigInteger value) throws ValueRejection { return new IntegerValue(nonNull(value,reference,List.of())); }",
+    "  private static WireValue writeSkelIntDecimal(WireValue reference,BigInteger value) throws ValueRejection { return new DecimalValue(String.valueOf(nonNull(value,reference,List.of())) + \".0\"); }",
+    "  private static WireValue writeSkelIntString(WireValue reference,BigInteger value) throws ValueRejection { return new StringValue(String.valueOf(nonNull(value,reference,List.of()))); }",
+    "  private static String readSkelDec(WireValue value) { return ((DecimalValue)value).text(); }",
+    "  private static WireValue writeSkelDec(WireValue reference,String value) throws ValueRejection { return new DecimalValue(nonNull(value,reference,List.of())); }",
+    "  private static String readSkelStr(Runtime _rt,WireValue reference,WireValue value) throws ValueRejection { return _rt.context.decodeText(reference,value); }",
+    "  private static WireValue writeSkelStr(Runtime _rt,WireValue reference,String value) throws ValueRejection { return _rt.context.encodeText(reference,nonNull(value,reference,List.of())); }",
+    "  private static Bytes readSkelBytes(Runtime _rt,necoherence.semantic.Checked checked,WireValue value) throws ValueRejection { return _rt.context.bytes(checked,value); }",
+    "  private static WireValue writeSkelBytes(Runtime _rt,WireValue reference,Bytes value) throws ValueRejection { return _rt.context.encodeBytes(nonNull(value,reference,List.of())); }",
+    "  private static Unit readSkelUnit() { return Unit.VALUE; }",
+    "  private static WireValue writeSkelUnit(WireValue reference,Unit value) throws ValueRejection { nonNull(value,reference,List.of()); return new NullValue(); }",
+    "  private static WireValue writeSkelUnknown(WireValue reference,WireValue value) throws ValueRejection { return nonNull(value,reference,List.of()); }",
+    "  private static <T> T readSkelNever(WireValue reference,WireValue value) throws ValueRejection { throw new ValueRejection(reference,List.of(),SimpleValueCondition.UNINHABITED,List.of(),new Present<>(necoherence.semantic.WireJson.fromWire(value))); }",
+    "  private static WireValue writeSkelNever(WireValue reference,Object value) throws ValueRejection { nonNull(value,reference,List.of()); throw new AssertionError(\"uninhabited type\"); }",
+    "  private static <T> List<T> readSkelArray(Runtime _rt,necoherence.semantic.Checked checked,WireValue value,Reader<T> itemReader) throws ValueRejection { List<T> items=new ArrayList<>(); for(WireValue item:((ArrayValue)value).items()) items.add(itemReader.read(_rt,checked,item)); return List.copyOf(items); }",
+    "  private static <T> List<Nullable<T>> readSkelNullableArray(Runtime _rt,necoherence.semantic.Checked checked,WireValue value,Reader<T> itemReader) throws ValueRejection { List<Nullable<T>> items=new ArrayList<>(); for(WireValue item:((ArrayValue)value).items()) items.add(item instanceof NullValue ? new Null<>() : new NonNull<>(itemReader.read(_rt,checked,item))); return List.copyOf(items); }",
+    "  private static <T> WireValue writeSkelArray(Runtime _rt,WireValue reference,List<T> items,Writer<T> itemWriter) throws ValueRejection { nonNull(items,reference,List.of()); List<WireValue> values=new ArrayList<>(); for(int i=0;i<items.size();i++) { T item=nonNull(items.get(i),reference,List.of(SemanticValues.variant(\"Index\",new StringValue(Integer.toString(i))))); values.add(itemWriter.write(_rt,item)); } return new ArrayValue(values); }",
+    "  private static <T> WireValue writeSkelNullableArray(Runtime _rt,WireValue reference,List<Nullable<T>> items,Writer<T> itemWriter) throws ValueRejection { nonNull(items,reference,List.of()); List<WireValue> values=new ArrayList<>(); for(int i=0;i<items.size();i++) { Nullable<T> item=nonNull(items.get(i),reference,List.of(SemanticValues.variant(\"Index\",new StringValue(Integer.toString(i))))); values.add(item instanceof Null<T> ? new NullValue() : itemWriter.write(_rt,((NonNull<T>)item).value())); } return new ArrayValue(values); }",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,7 +87,6 @@ pub(super) struct Field {
     pub(super) wire: String,
     pub(super) name: String,
     pub(super) java_type: String,
-    pub(super) read: String,
     pub(super) write: String,
     pub(super) reference: Value,
 }
@@ -71,10 +94,14 @@ pub(super) struct Field {
 pub(super) struct Model {
     pub(super) graph: Value,
     pub(super) library: Value,
+    pub(super) table: crate::skeleton::SkeletonTable,
+    pub(super) scope: crate::materialization::MaterializationScope,
     pub(super) entrypoints: Vec<String>,
     pub(super) composition: Option<Value>,
-    pub(super) generation_document: String,
     pub(super) generation_basis: String,
+    pub(super) signature_basis: String,
+    pub(super) graph_asset_name: String,
+    pub(super) graph_asset_sha256: String,
 }
 
 pub(super) struct Emitter {
@@ -84,11 +111,16 @@ pub(super) struct Emitter {
     pub(super) definition_names: Vec<String>,
     pub(super) names: Vec<String>,
     pub(super) types: Vec<usize>,
-    pub(super) graph: Value,
     pub(super) library: Value,
+    pub(super) table: crate::skeleton::SkeletonTable,
+    pub(super) scope: crate::materialization::MaterializationScope,
+    pub(super) emitted_product_skeletons: HashSet<usize>,
+    pub(super) emitted_union_skeletons: HashSet<usize>,
     pub(super) problem: Option<Value>,
-    pub(super) generation_document: String,
     pub(super) generation_basis: String,
+    pub(super) signature_basis: String,
+    pub(super) graph_asset_name: String,
+    pub(super) graph_asset_sha256: String,
     pub(super) tag_key: String,
     pub(super) integer_profile: Value,
     pub(super) providers: Vec<Value>,
@@ -145,11 +177,16 @@ impl Emitter {
             nodes,
             definition_names,
             types,
-            graph: model.graph,
             library: model.library,
+            table: model.table,
+            scope: model.scope,
+            emitted_product_skeletons: HashSet::new(),
+            emitted_union_skeletons: HashSet::new(),
             problem,
-            generation_document: model.generation_document,
             generation_basis: model.generation_basis,
+            signature_basis: model.signature_basis,
+            graph_asset_name: model.graph_asset_name,
+            graph_asset_sha256: model.graph_asset_sha256,
             tag_key,
             integer_profile: profile,
             providers,
@@ -164,6 +201,9 @@ impl Emitter {
         };
         emitter.reserve(class_name)?;
         for ty in emitter.types.clone() {
+            if !emitter.has_emitted_class(ty) {
+                continue;
+            }
             let name = format!("Type{}", prefix(&emitter.definition_name(ty)?));
             emitter.reserve(&name)?;
             *emitter
@@ -204,6 +244,9 @@ impl Emitter {
             }
         }
         for ty in emitter.types.clone() {
+            if !emitter.has_emitted_class(ty) {
+                continue;
+            }
             let shape = emitter.shape(ty)?.clone();
             if tag(&shape)? == "Product" {
                 for spec in list(emitter.payload(&shape)?, "fields")? {
@@ -266,6 +309,9 @@ impl Emitter {
         let mut forbidden = self.reserved.clone();
         forbidden.insert(self.class_name.clone());
         for &ty in &self.types {
+            if !self.has_emitted_class(ty) {
+                continue;
+            }
             let shape = self.shape(ty)?;
             if tag(shape)? == "Product" {
                 for spec in list(self.payload(shape)?, "fields")? {
@@ -426,7 +472,34 @@ impl Emitter {
     }
 
     pub(super) fn type_ref(&self, ty: usize) -> String {
-        format!("{}.CONTEXT.reference({ty})", self.runtime_name)
+        let id = self
+            .definition_names
+            .get(ty)
+            .map(String::as_str)
+            .unwrap_or_default();
+        format!("TypeSignatures.typeReference({})", quote(id))
+    }
+
+    pub(super) fn is_public(&self, ty: usize) -> bool {
+        self.definition_names
+            .get(ty)
+            .is_some_and(|id| self.table.surface.is_public(id))
+    }
+
+    pub(super) fn is_anon_composite(&self, ty: usize) -> bool {
+        self.definition_names
+            .get(ty)
+            .is_some_and(|id| self.table.surface.is_referenced_anon_composite(id))
+    }
+
+    pub(super) fn has_emitted_class(&self, ty: usize) -> bool {
+        self.is_public(ty) || self.is_anon_composite(ty)
+    }
+
+    pub(super) fn resolve_alias_index(&self, ty: usize) -> Result<usize> {
+        let name = self.definition_name(ty)?;
+        let resolved = self.table.surface.resolve_alias(&name).to_owned();
+        self.index_of(&resolved)
     }
 
     pub(super) fn storage(&self, ty: usize) -> Result<String> {
@@ -437,6 +510,37 @@ impl Emitter {
             "Bytes" | "RawBody" => "Bytes".to_owned(),
             "Unit" => "Unit".to_owned(),
             "Unknown" => "WireValue".to_owned(),
+            "Sealed" => {
+                if self.is_public(ty) {
+                    self.name(ty)?
+                } else {
+                    "WireValue".to_owned()
+                }
+            }
+            "Array" => {
+                if self.has_emitted_class(ty) {
+                    self.name(ty)?
+                } else {
+                    let item_contract = field(self.payload(self.shape(ty)?)?, "item")?;
+                    let item =
+                        self.index_of(text(field(item_contract, "type_ref")?, "definition_name")?)?;
+                    let nullable = flag(item_contract, "nullable")?;
+                    let item_storage = self.storage(item)?;
+                    if nullable {
+                        format!("List<Nullable<{item_storage}>>")
+                    } else {
+                        format!("List<{item_storage}>")
+                    }
+                }
+            }
+            "Alias" => {
+                if self.is_public(ty) {
+                    self.name(ty)?
+                } else {
+                    let target = self.resolve_alias_index(ty)?;
+                    self.storage(target)?
+                }
+            }
             _ => self.name(ty)?,
         })
     }
@@ -518,26 +622,38 @@ impl Emitter {
                 quote(&class_name)
             ),
         );
-        line(&mut self.out, &format!("  private {class_name}() {{}}"));
-        self.runtime_line(
-            "  private static final TypeSignatures.TypeSignatureLibrary LIBRARY = loadLibrary();",
+        line(
+            &mut self.out,
+            &format!(
+                "  public static final String GRAPH_ASSET_FILE = {};",
+                quote(&self.graph_asset_name)
+            ),
         );
-        self.runtime_line("  private static final WireValue LIBRARY_VALUE = TypeSignatures.parseWire(LIBRARY.encode());");
-        self.runtime_line("  private static final Context CONTEXT = new Context(TypeSignatures.parseWire(contextText()));");
-        self.runtime_line("  private static TypeSignatures.TypeSignatureLibrary loadLibrary() { try { return TypeSignatures.TypeSignatureLibrary.decode(libraryText()); } catch (GenerationFailure failure) { throw new ExceptionInInitializerError(failure); } }");
-        let library_text = wire_text(&self.library);
-        self.embed("libraryText", &library_text);
-        let graph_text = wire_text(&self.graph);
-        self.embed("contextText", &graph_text);
-        if self.problem.is_some() {
-            let document = self.generation_document.clone();
-            let basis = self.generation_basis.clone();
-            self.embed("generationDocumentText", &document);
-            self.embed("generationBasisText", &basis);
-        }
+        line(
+            &mut self.out,
+            &format!(
+                "  public static final String GRAPH_ASSET_SHA256 = {};",
+                quote(&self.graph_asset_sha256)
+            ),
+        );
+        line(
+            &mut self.out,
+            &format!(
+                "  public static final String MATERIALIZED_SCOPE_DIGEST = {};",
+                quote(&self.scope.scope_digest)
+            ),
+        );
+        line(&mut self.out, &format!("  private {class_name}() {{}}"));
+        let signature_basis = self.signature_basis.clone();
+        self.embed("signatureBasisText", &signature_basis);
+        let basis = self.generation_basis.clone();
+        self.embed("generationBasisText", &basis);
+        self.emit_materialization_surface()?;
         self.helpers();
         for ty in self.types.clone() {
-            self.type_declaration(ty)?;
+            if self.has_emitted_class(ty) {
+                self.type_declaration(ty)?;
+            }
         }
         for (id, contract) in self.contracts.clone().into_iter().enumerate() {
             self.port_codec(&contract, id)?;
@@ -562,6 +678,224 @@ impl Emitter {
         Ok(std::mem::take(&mut self.out))
     }
 
+    fn emit_materialization_surface(&mut self) -> Result<()> {
+        let rt = self.runtime_name.clone();
+        let manifest_defs: Vec<String> = self
+            .scope
+            .materialized_definitions
+            .iter()
+            .map(|id| format!("value.add({});", quote(id)))
+            .collect();
+        let manifest_eps: Vec<String> = self
+            .scope
+            .materialized_entrypoints
+            .iter()
+            .map(|id| format!("value.add({});", quote(id)))
+            .collect();
+        let manifest_pub_types: Vec<String> = self
+            .scope
+            .materialized_public_types
+            .iter()
+            .map(|id| format!("value.add({});", quote(id)))
+            .collect();
+        let manifest_types: Vec<String> = self
+            .scope
+            .materialized_types
+            .iter()
+            .map(|id| format!("value.add({});", quote(id)))
+            .collect();
+        let defs_expr = collection(
+            &mut self.runtime,
+            &mut self.initializer_id,
+            "List<String>",
+            "new ArrayList<>()",
+            "List.copyOf(value)",
+            &manifest_defs,
+        );
+        let eps_expr = collection(
+            &mut self.runtime,
+            &mut self.initializer_id,
+            "List<String>",
+            "new ArrayList<>()",
+            "List.copyOf(value)",
+            &manifest_eps,
+        );
+        let pub_types_expr = collection(
+            &mut self.runtime,
+            &mut self.initializer_id,
+            "List<String>",
+            "new ArrayList<>()",
+            "List.copyOf(value)",
+            &manifest_pub_types,
+        );
+        let types_expr = collection(
+            &mut self.runtime,
+            &mut self.initializer_id,
+            "List<String>",
+            "new ArrayList<>()",
+            "List.copyOf(value)",
+            &manifest_types,
+        );
+        self.runtime_line(&format!(
+            "  private static final TypeSignatures.MaterializationManifest MATERIALIZATION_MANIFEST = new TypeSignatures.MaterializationManifest({defs_expr},{eps_expr},{pub_types_expr},{types_expr});"
+        ));
+        self.runtime_line("  private static final TypeSignatures.MaterializationRequirement MATERIALIZATION_REQUIREMENT = new TypeSignatures.MaterializationRequirement(TypeSignatures.parseWire(signatureBasisText()),MATERIALIZED_SCOPE_DIGEST);");
+        let library_definitions = list(&self.library, "definitions")?.to_vec();
+        let mut all_def_entries = Vec::with_capacity(library_definitions.len());
+        let mut mat_def_entries = Vec::new();
+        for def in &library_definitions {
+            let id = text(def, "id")?;
+            all_def_entries.push(format!("value.add({});", quote(id)));
+            if self.scope.is_definition_materialized(id) {
+                let wire = text(def, "wire_identity")?;
+                let kind = match tag(field(def, "shape")?)? {
+                    "Value" => "VALUE",
+                    "Message" => "MESSAGE",
+                    "Operation" => "OPERATION",
+                    "Symbol" => "SYMBOL",
+                    _ => return Err(emission("unknown definition shape")),
+                };
+                mat_def_entries.push(format!(
+                    "value.put({},new TypeSignatures.MaterializedDefinition({},{},TypeSignatures.DefinitionKind.{kind}));",
+                    quote(id),
+                    quote(id),
+                    quote(wire),
+                ));
+            }
+        }
+        let all_defs_expr = collection(
+            &mut self.runtime,
+            &mut self.initializer_id,
+            "Set<String>",
+            "new HashSet<>()",
+            "Set.copyOf(value)",
+            &all_def_entries,
+        );
+        self.runtime_line(&format!(
+            "  private static final Set<String> ALL_DEFINITION_IDS = {all_defs_expr};"
+        ));
+        let mat_defs_expr = collection(
+            &mut self.runtime,
+            &mut self.initializer_id,
+            "Map<String,TypeSignatures.MaterializedDefinition>",
+            "new HashMap<>()",
+            "Map.copyOf(value)",
+            &mat_def_entries,
+        );
+        self.runtime_line(&format!(
+            "  private static final Map<String,TypeSignatures.MaterializedDefinition> MATERIALIZED_DEFINITIONS = {mat_defs_expr};"
+        ));
+        line(
+            &mut self.out,
+            &format!(
+                "  public static SemanticGeneration.GenerationBasis signatureBasis() {{ return GenerationBasis.decode({rt}.generationBasisText()); }}"
+            ),
+        );
+        line(
+            &mut self.out,
+            &format!(
+                "  public static TypeSignatures.MaterializationManifest materializationManifest() {{ return {rt}.MATERIALIZATION_MANIFEST; }}"
+            ),
+        );
+        line(
+            &mut self.out,
+            &format!(
+                "  public static TypeSignatures.MaterializationRequirement materializationRequirement() {{ return {rt}.MATERIALIZATION_REQUIREMENT; }}"
+            ),
+        );
+        line(
+            &mut self.out,
+            "  public static Runtime initializeFromBytes(byte[] compressedBytes) throws TypeSignatures.CompressedGraphFailure { return initializeFromBytes(compressedBytes,TypeSignatures.DEFAULT_MAX_DECOMPRESSED_BYTES); }",
+        );
+        line(
+            &mut self.out,
+            "  public static Runtime initializeFromBytes(byte[] compressedBytes,int maxBytes) throws TypeSignatures.CompressedGraphFailure { CheckedGeneration checked=TypeSignatures.admitCompressedGeneration(signatureBasis(),GRAPH_ASSET_SHA256,compressedBytes,maxBytes); return new Runtime(checked); }",
+        );
+        line(
+            &mut self.out,
+            "  public static Runtime initialize(CheckedGeneration checked) throws TypeSignatures.GenerationBasisMismatch { Objects.requireNonNull(checked,\"checked\"); GenerationBasis required=signatureBasis(); if(!checked.basis().equals(required)) throw new TypeSignatures.GenerationBasisMismatch(checked.basis(),required); return new Runtime(checked); }",
+        );
+        line(
+            &mut self.out,
+            "  public static TypeSignatures.CheckedMaterializationScope initializeWithRequirement(CheckedGeneration checked,TypeSignatures.MaterializationRequirement expected) throws TypeSignatures.MaterializationRequirementMismatch { return TypeSignatures.admitMaterializationRequirement(checked,materializationRequirement(),materializationManifest(),expected); }",
+        );
+        line(
+            &mut self.out,
+            &format!(
+                "  public static TypeSignatures.MaterializationLookup<TypeSignatures.MaterializedDefinition> lookupDefinition(String targetId) {{ TypeSignatures.MaterializedDefinition def={rt}.MATERIALIZED_DEFINITIONS.get(targetId); if(def!=null) return new TypeSignatures.Materialized<>(def); if({rt}.ALL_DEFINITION_IDS.contains(targetId)) return new TypeSignatures.NotMaterialized<>(targetId,MATERIALIZED_SCOPE_DIGEST); return new TypeSignatures.UnknownTarget<>(targetId); }}"
+            ),
+        );
+        let ep_def_entries: Vec<String> = self
+            .definitions
+            .iter()
+            .map(|def| Ok(format!("value.add({});", quote(text(def, "id")?))))
+            .collect::<Result<Vec<_>>>()?;
+        let ep_defs_expr = collection(
+            &mut self.runtime,
+            &mut self.initializer_id,
+            "Set<String>",
+            "new HashSet<>()",
+            "Set.copyOf(value)",
+            &ep_def_entries,
+        );
+        self.runtime_line(&format!(
+            "  private static final Set<String> MATERIALIZED_ENTRYPOINT_DEFINITIONS = {ep_defs_expr};"
+        ));
+        line(&mut self.out, "  public static final class Runtime {");
+        line(
+            &mut self.out,
+            "    private final CheckedGeneration checked;",
+        );
+        line(&mut self.out, "    private final Context context;");
+        line(
+            &mut self.out,
+            "    private final TypeSignatures.TypeSignatureLibrary library;",
+        );
+        line(
+            &mut self.out,
+            "    private final List<WireValue> annotations;",
+        );
+        line(
+            &mut self.out,
+            "    private final Map<String,WireValue> declarations;",
+        );
+        line(
+            &mut self.out,
+            "    private final Map<String,Codec<?>> codecs;",
+        );
+        line(&mut self.out, "    private final Set<String> allTypeIds;");
+        line(&mut self.out, &format!("    private Runtime(CheckedGeneration checked) {{ this.checked=Objects.requireNonNull(checked); this.context=checked.valueContext(); this.library=TypeSignatures.TypeSignatureLibrary.ofChecked(checked); this.annotations=List.copyOf(this.library.annotations()); Map<String,WireValue> decls=new LinkedHashMap<>(); for(WireValue def:this.library.definitions()){{ String id=SemanticValues.s(SemanticValues.f(def,\"id\")); if({rt}.MATERIALIZED_ENTRYPOINT_DEFINITIONS.contains(id)) decls.put(id,def); }} this.declarations=Collections.unmodifiableMap(decls); Set<String> typeIds=new HashSet<>(); for(WireValue node:this.library.nodes()){{ typeIds.add(SemanticValues.s(SemanticValues.f(node,\"id\"))); }} this.allTypeIds=Set.copyOf(typeIds); this.codecs={rt}.buildCodecs(this); }}"));
+        line(
+            &mut self.out,
+            "    public CheckedGeneration checked() { return checked; }",
+        );
+        line(
+            &mut self.out,
+            "    public TypeSignatures.TypeSignatureLibrary library() { return library; }",
+        );
+        line(
+            &mut self.out,
+            "    public List<WireValue> annotations() { return annotations; }",
+        );
+        line(&mut self.out, "    public List<WireValue> annotations(WireValue target) { return annotations.stream().filter(value->SemanticValues.f(value,\"target\").equals(target)).toList(); }");
+        line(
+            &mut self.out,
+            "    public Map<String,WireValue> declarations() { return declarations; }",
+        );
+        line(
+            &mut self.out,
+            "    public Map<String,Codec<?>> codecs() { return codecs; }",
+        );
+        line(&mut self.out, "    public void validateValue(String targetId,WireValue value) throws ValueRejection { context.validate(TypeSignatures.typeReference(targetId),value); }");
+        line(&mut self.out, "    public TypeSignatures.MaterializationLookup<Codec<?>> lookupType(String targetId) { Codec<?> codec=codecs.get(targetId); if(codec!=null) return new TypeSignatures.Materialized<>(codec); if(allTypeIds.contains(targetId)) return new TypeSignatures.NotMaterialized<>(targetId,MATERIALIZED_SCOPE_DIGEST); return new TypeSignatures.UnknownTarget<>(targetId); }");
+        if self.problem.is_some() {
+            line(&mut self.out, &format!("    public RunResult run(Providers providers,Arguments arguments,NetworkEffect.NetworkState network) {{ return {rt}.run(this,providers,arguments,network); }}"));
+            line(&mut self.out, &format!("    public ResumeResult resume(SemanticExecution.Execution execution,SemanticExecution.ExecutionObservation observation) {{ var result={rt}.mapProgress(this,SemanticExecution.resume(execution,observation)); if(result instanceof {rt}.ProgressRejected rejected) return new ResumeRejected(rejected.failure()); return new Progressed((({rt}.ProgressAccepted)result).progress()); }}"));
+        }
+        line(&mut self.out, "  }");
+        Ok(())
+    }
+
     fn helpers(&mut self) {
         let runtime_name = self.runtime_name.clone();
         let discriminator = quote(&self.tag_key);
@@ -576,60 +910,16 @@ impl Emitter {
     fn type_declaration(&mut self, ty: usize) -> Result<()> {
         let kind = tag(self.shape(ty)?)?.to_owned();
         match kind.as_str() {
-            "Product" => self.product(ty)?,
-            "TaggedUnion" => self.union(ty)?,
-            "Array" => self.array(ty)?,
-            "Sealed" => self.opaque_carrier(ty)?,
-            "Never" => self.never(ty)?,
-            _ => self.scalar_type(ty)?,
+            "Product" => self.product(ty),
+            "TaggedUnion" => self.union(ty),
+            "Array" => self.array(ty),
+            "Sealed" => self.opaque_carrier(ty),
+            "Never" => self.never(ty),
+            _ => self.scalar_type(ty),
         }
-        self.codec(ty)
     }
 
-    fn codec(&mut self, ty: usize) -> Result<()> {
-        let kind = tag(self.shape(ty)?)?.to_owned();
-        let native = self.storage(ty)?;
-        let rt = self.runtime_name.clone();
-        let type_ref = self.type_ref(ty);
-        if kind == "Never" {
-            self.runtime_line(&format!("  private static {native} read{ty}(necoherence.semantic.Checked checked,WireValue value) throws ValueRejection {{ throw new ValueRejection({type_ref},List.of(),SimpleValueCondition.UNINHABITED,List.of(),new Present<>(necoherence.semantic.WireJson.fromWire(value))); }}"));
-            self.runtime_line(&format!("  private static WireValue write{ty}({native} value) throws ValueRejection {{ nonNull(value,{type_ref},List.of()); throw new AssertionError(\"uninhabited type\"); }}"));
-            return Ok(());
-        }
-        let (read, write) = match kind.as_str() {
-            "Boolean" => (
-                "((BooleanValue)value).value()".to_owned(),
-                "new BooleanValue(value)".to_owned(),
-            ),
-            "Integer" => (
-                format!("{rt}.CONTEXT.integerValue({type_ref},value)"),
-                self.integer_wire(ty, "value")?,
-            ),
-            "Decimal" => (
-                "((DecimalValue)value).text()".to_owned(),
-                "new DecimalValue(value)".to_owned(),
-            ),
-            "String" => (
-                format!("{rt}.CONTEXT.decodeText({type_ref},value)"),
-                format!("{rt}.CONTEXT.encodeText({type_ref},value)"),
-            ),
-            "Bytes" | "RawBody" => (
-                format!("{rt}.CONTEXT.bytes(checked,value)"),
-                "bytesWire(value)".to_owned(),
-            ),
-            "Unit" => ("Unit.VALUE".to_owned(), "new NullValue()".to_owned()),
-            "Unknown" => ("value".to_owned(), "value".to_owned()),
-            _ => (
-                format!("{}.decoded(checked,value)", self.name(ty)?),
-                "value.rawWire()".to_owned(),
-            ),
-        };
-        self.runtime_line(&format!("  private static {native} read{ty}(necoherence.semantic.Checked checked,WireValue value) throws ValueRejection {{ return {read}; }}"));
-        self.runtime_line(&format!("  private static WireValue write{ty}({native} value) throws ValueRejection {{ nonNull(value,{type_ref},List.of()); return {write}; }}"));
-        Ok(())
-    }
-
-    fn integer_wire(&self, ty: usize, value: &str) -> Result<String> {
+    fn integer_writer_helper(&self, ty: usize) -> Result<&'static str> {
         let spec = self.payload(self.shape(ty)?)?;
         let profile = &self.integer_profile;
         let name = match spec.get("domain").and_then(Value::as_str) {
@@ -645,45 +935,124 @@ impl Emitter {
             .filter_map(|form| form.get("tag").and_then(Value::as_str))
             .collect();
         if forms.contains(&"Number") {
-            return Ok(format!("new IntegerValue({value})"));
+            return Ok("writeSkelIntNumber");
         }
         if forms.contains(&"IntegralDecimal") {
-            return Ok(format!(
-                "new DecimalValue(String.valueOf({value}) + \".0\")"
-            ));
+            return Ok("writeSkelIntDecimal");
         }
         if forms.contains(&"DecimalString") {
-            return Ok(format!("new StringValue(String.valueOf({value}))"));
+            return Ok("writeSkelIntString");
         }
         Err(emission("integer domain has no encoding form"))
     }
 
-    fn primitive_read(&self, ty: usize, value: &str) -> Result<String> {
-        let rt = &self.runtime_name;
-        let type_ref = self.type_ref(ty);
-        let shape = self.shape(ty)?;
-        Ok(match tag(shape)? {
-            "Boolean" => format!("((BooleanValue){value}).value()"),
-            "Integer" => format!("{rt}.CONTEXT.integerValue({type_ref},{value})"),
-            "Decimal" => format!("((DecimalValue){value}).text()"),
-            "String" => format!("{rt}.CONTEXT.decodeText({type_ref},{value})"),
-            "Bytes" | "RawBody" => format!("{rt}.CONTEXT.bytes(checked,{value})"),
-            "Unit" => "Unit.VALUE".to_owned(),
-            _ => value.to_owned(),
-        })
+    pub(super) fn read_expr(&self, ty: usize, checked: &str, value: &str) -> Result<String> {
+        self.read_expr_at(ty, checked, value, 0)
     }
 
-    fn primitive_write(&self, ty: usize, value: &str) -> Result<String> {
+    fn read_expr_at(&self, ty: usize, checked: &str, value: &str, depth: usize) -> Result<String> {
         let rt = &self.runtime_name;
         let type_ref = self.type_ref(ty);
         Ok(match tag(self.shape(ty)?)? {
-            "Boolean" => format!("new BooleanValue({value})"),
-            "Integer" => self.integer_wire(ty, value)?,
-            "Decimal" => format!("new DecimalValue({value})"),
-            "String" => format!("{rt}.CONTEXT.encodeText({type_ref},{value})"),
-            "Bytes" | "RawBody" => format!("{rt}.bytesWire({value})"),
-            "Unit" => "new NullValue()".to_owned(),
-            _ => value.to_owned(),
+            "Boolean" => format!("{rt}.readSkelBool({value})"),
+            "Integer" => format!("{rt}.readSkelInt(_rt,{type_ref},{value})"),
+            "Decimal" => format!("{rt}.readSkelDec({value})"),
+            "String" => format!("{rt}.readSkelStr(_rt,{type_ref},{value})"),
+            "Bytes" | "RawBody" => format!("{rt}.readSkelBytes(_rt,{checked},{value})"),
+            "Unit" => format!("{rt}.readSkelUnit()"),
+            "Unknown" => value.to_owned(),
+            "Never" => format!("{rt}.<{}>readSkelNever({type_ref},{value})", self.name(ty)?),
+            "Sealed" => {
+                if self.is_public(ty) {
+                    format!("{}.decoded(_rt,{checked},{value})", self.name(ty)?)
+                } else {
+                    value.to_owned()
+                }
+            }
+            "Array" => {
+                if self.has_emitted_class(ty) {
+                    format!("{}.decoded(_rt,{checked},{value})", self.name(ty)?)
+                } else {
+                    let item_contract = field(self.payload(self.shape(ty)?)?, "item")?;
+                    let item =
+                        self.index_of(text(field(item_contract, "type_ref")?, "definition_name")?)?;
+                    let nullable = flag(item_contract, "nullable")?;
+                    let c_var = format!("_c{depth}");
+                    let v_var = format!("_v{depth}");
+                    let inner = self.read_expr_at(item, &c_var, &v_var, depth + 1)?;
+                    if nullable {
+                        format!(
+                            "{rt}.readSkelNullableArray(_rt,{checked},{value},(_r{depth},{c_var},{v_var})->{inner})"
+                        )
+                    } else {
+                        format!("{rt}.readSkelArray(_rt,{checked},{value},(_r{depth},{c_var},{v_var})->{inner})")
+                    }
+                }
+            }
+            "Alias" => {
+                if self.is_public(ty) {
+                    format!("{}.decoded(_rt,{checked},{value})", self.name(ty)?)
+                } else {
+                    let target = self.resolve_alias_index(ty)?;
+                    self.read_expr_at(target, checked, value, depth)?
+                }
+            }
+            _ => format!("{}.decoded(_rt,{checked},{value})", self.name(ty)?),
+        })
+    }
+
+    pub(super) fn write_expr(&self, ty: usize, value: &str) -> Result<String> {
+        self.write_expr_at(ty, value, 0)
+    }
+
+    fn write_expr_at(&self, ty: usize, value: &str, depth: usize) -> Result<String> {
+        let rt = &self.runtime_name;
+        let type_ref = self.type_ref(ty);
+        Ok(match tag(self.shape(ty)?)? {
+            "Boolean" => format!("{rt}.writeSkelBool({type_ref},{value})"),
+            "Integer" => format!(
+                "{rt}.{}({type_ref},{value})",
+                self.integer_writer_helper(ty)?
+            ),
+            "Decimal" => format!("{rt}.writeSkelDec({type_ref},{value})"),
+            "String" => format!("{rt}.writeSkelStr(_rt,{type_ref},{value})"),
+            "Bytes" | "RawBody" => format!("{rt}.writeSkelBytes(_rt,{type_ref},{value})"),
+            "Unit" => format!("{rt}.writeSkelUnit({type_ref},{value})"),
+            "Unknown" => format!("{rt}.writeSkelUnknown({type_ref},{value})"),
+            "Never" => format!("{rt}.writeSkelNever({type_ref},{value})"),
+            "Sealed" => {
+                if self.is_public(ty) {
+                    format!("{rt}.nonNull({value},{type_ref},List.of()).rawWire(_rt)")
+                } else {
+                    format!("{rt}.writeSkelUnknown({type_ref},{value})")
+                }
+            }
+            "Array" => {
+                if self.has_emitted_class(ty) {
+                    format!("{rt}.nonNull({value},{type_ref},List.of()).rawWire(_rt)")
+                } else {
+                    let item_contract = field(self.payload(self.shape(ty)?)?, "item")?;
+                    let item =
+                        self.index_of(text(field(item_contract, "type_ref")?, "definition_name")?)?;
+                    let nullable = flag(item_contract, "nullable")?;
+                    let v_var = format!("_w{depth}");
+                    let inner = self.write_expr_at(item, &v_var, depth + 1)?;
+                    if nullable {
+                        format!("{rt}.writeSkelNullableArray(_rt,{type_ref},{value},(_rw{depth},{v_var})->{inner})")
+                    } else {
+                        format!("{rt}.writeSkelArray(_rt,{type_ref},{value},(_rw{depth},{v_var})->{inner})")
+                    }
+                }
+            }
+            "Alias" => {
+                if self.is_public(ty) {
+                    format!("{rt}.nonNull({value},{type_ref},List.of()).rawWire(_rt)")
+                } else {
+                    let target = self.resolve_alias_index(ty)?;
+                    self.write_expr_at(target, value, depth)?
+                }
+            }
+            _ => format!("{rt}.nonNull({value},{type_ref},List.of()).rawWire(_rt)"),
         })
     }
 
@@ -693,11 +1062,7 @@ impl Emitter {
         let rt = self.runtime_name.clone();
         let type_ref = self.type_ref(ty);
         let target = if kind == "Alias" {
-            let target_name = text(
-                field(self.payload(self.shape(ty)?)?, "target")?,
-                "definition_name",
-            )?;
-            self.index_of(target_name)?
+            self.resolve_alias_index(ty)?
         } else {
             ty
         };
@@ -708,31 +1073,23 @@ impl Emitter {
         );
         line(&mut self.out, &format!("    private final {stored} value;"));
         line(&mut self.out, &format!("    private {name}({stored} value) throws ValueRejection {{ this.value={rt}.nonNull(value,{type_ref},List.of()); }}"));
-        line(&mut self.out, &format!("    public static {name} of({stored} value) throws ValueRejection {{ {name} result=new {name}(value); {rt}.CONTEXT.validate({type_ref},result.rawWire()); return result; }}"));
-        let decode = if kind == "Alias" {
-            format!("{rt}.read{target}(checked,value)")
-        } else {
-            self.primitive_read(ty, "value")?
-        };
-        line(&mut self.out, &format!("    private static {name} decoded(necoherence.semantic.Checked checked,WireValue value) throws ValueRejection {{ return new {name}({decode}); }}"));
-        line(&mut self.out, &format!("    public static {name} fromWire(WireValue value) throws ValueRejection {{ necoherence.semantic.Checked checked={rt}.CONTEXT.check({type_ref},value); return decoded(checked,value); }}"));
-        line(&mut self.out, &format!("    public static {name} decode(String text) throws ValueRejection {{ necoherence.semantic.Checked checked={rt}.CONTEXT.decodeChecked({type_ref},text); return decoded(checked,checked.value()); }}"));
-        line(&mut self.out, &format!("    public static {name} decodeWithDefaults(String text) throws ValueRejection {{ necoherence.semantic.Checked checked={rt}.CONTEXT.decodeCheckedWithDefaults({type_ref},text); return decoded(checked,checked.value()); }}"));
+        line(&mut self.out, &format!("    public static {name} of(Runtime _rt,{stored} value) throws ValueRejection {{ {name} result=new {name}(value); _rt.context.validate({type_ref},result.rawWire(_rt)); return result; }}"));
+        let decode = self.read_expr(target, "checked", "value")?;
+        line(&mut self.out, &format!("    private static {name} decoded(Runtime _rt,necoherence.semantic.Checked checked,WireValue value) throws ValueRejection {{ return new {name}({decode}); }}"));
+        line(&mut self.out, &format!("    public static {name} fromWire(Runtime _rt,WireValue value) throws ValueRejection {{ necoherence.semantic.Checked checked=_rt.context.check({type_ref},value); return decoded(_rt,checked,value); }}"));
+        line(&mut self.out, &format!("    public static {name} decode(Runtime _rt,String text) throws ValueRejection {{ necoherence.semantic.Checked checked=_rt.context.decodeChecked({type_ref},text); return decoded(_rt,checked,checked.value()); }}"));
+        line(&mut self.out, &format!("    public static {name} decodeWithDefaults(Runtime _rt,String text) throws ValueRejection {{ necoherence.semantic.Checked checked=_rt.context.decodeCheckedWithDefaults({type_ref},text); return decoded(_rt,checked,checked.value()); }}"));
         line(
             &mut self.out,
             &format!("    public {stored} value() {{ return value; }}"),
         );
-        let raw = if kind == "Alias" {
-            format!("{rt}.write{target}(value)")
-        } else {
-            self.primitive_write(ty, "value")?
-        };
+        let raw = self.write_expr(target, "value")?;
         line(
             &mut self.out,
-            &format!("    private WireValue rawWire() throws ValueRejection {{ return {raw}; }}"),
+            &format!("    private WireValue rawWire(Runtime _rt) throws ValueRejection {{ return {raw}; }}"),
         );
-        line(&mut self.out, &format!("    public WireValue wire() throws ValueRejection {{ WireValue value=rawWire(); {rt}.CONTEXT.validate({type_ref},value); return value; }}"));
-        line(&mut self.out, "    public String encode() throws ValueRejection { return SemanticValues.encodeWire(wire()); }");
+        line(&mut self.out, &format!("    public WireValue wire(Runtime _rt) throws ValueRejection {{ WireValue value=rawWire(_rt); _rt.context.validate({type_ref},value); return value; }}"));
+        line(&mut self.out, "    public String encode(Runtime _rt) throws ValueRejection { return SemanticValues.encodeWire(wire(_rt)); }");
         line(&mut self.out, "  }");
         Ok(())
     }
@@ -748,11 +1105,7 @@ impl Emitter {
             let port = self.port_index(&contract)?;
             fields.push(Field {
                 java_type: self.native_port(&contract)?,
-                read: format!(
-                    "{rt}.readPort{port}({rt}.field(object.get({})))",
-                    quote(&wire)
-                ),
-                write: format!("{rt}.wirePort{port}({java})"),
+                write: format!("{rt}.wirePort{port}(_rt,{java})"),
                 reference: self.reference_of(contract.ty)?,
                 wire,
                 name: java,
@@ -768,8 +1121,48 @@ impl Emitter {
             .ok_or_else(|| emission("unregistered contract"))
     }
 
+    fn ensure_product_skeleton(&mut self, skel_id: usize, arity: usize) {
+        if !self.emitted_product_skeletons.insert(skel_id) {
+            return;
+        }
+        self.runtime_line(&format!(
+            "  private static <T> T readSkelProduct_{skel_id}(Runtime _rt,WireValue value,Set<String> known,String[] wireNames,SlotReader[] readers,ProductFactory<T> factory) throws ValueRejection {{ ObjectValue object=(ObjectValue)value; Object[] values=new Object[{arity}]; for(int i=0;i<{arity};i++) values[i]=readers[i].read(_rt,field(object.get(wireNames[i]))); return factory.make(values,extras(object,known),object.members().stream().map(Member::key).toList()); }}"
+        ));
+        self.runtime_line(&format!(
+            "  private static WireValue writeSkelProduct_{skel_id}(String[] wireNames,List<Slot<WireValue>> slots,Map<String,WireValue> extra,List<String> order) {{ List<Member> fields=new ArrayList<>(); for(int i=0;i<{arity};i++) put(fields,wireNames[i],slots.get(i)); for(var entry:extra.entrySet()) fields.add(new Member(entry.getKey(),entry.getValue())); return SemanticValues.orderedObject(fields,order); }}"
+        ));
+    }
+
+    fn ensure_union_skeleton(&mut self, skel_id: usize, internal_flags: &[bool]) {
+        if !self.emitted_union_skeletons.insert(skel_id) {
+            return;
+        }
+        let count = internal_flags.len();
+        let flags_lit = internal_flags
+            .iter()
+            .map(|flag| if *flag { "true" } else { "false" })
+            .collect::<Vec<_>>()
+            .join(",");
+        self.runtime_line(&format!(
+            "  private static <T> T readSkelUnion_{skel_id}(Runtime _rt,necoherence.semantic.Checked checked,WireValue reference,WireValue value,List<Reader<T>> readers) throws ValueRejection {{ int idx=_rt.context.selectBranch(reference,value); if(idx>=0&&idx<{count}) return readers.get(idx).read(_rt,checked,value); throw new ValueRejection(reference,List.of(),SimpleValueCondition.NO_BRANCH_SELECTED,List.of(),new Present<>(necoherence.semantic.WireJson.fromWire(value))); }}"
+        ));
+        self.runtime_line(&format!(
+            "  private static final boolean[] SKEL_UNION_INTERNAL_{skel_id}=new boolean[]{{{flags_lit}}};"
+        ));
+        self.runtime_line(&format!(
+            "  private static WireValue writeSkelUnion_{skel_id}(WireValue reference,int branchIndex,String wireTag,WireValue encoded) throws ValueRejection {{ return SKEL_UNION_INTERNAL_{skel_id}[branchIndex] ? tagged(reference,encoded,wireTag) : encoded; }}"
+        ));
+    }
+
     fn product(&mut self, ty: usize) -> Result<()> {
         let name = self.name(ty)?;
+        let def_name = self.definition_name(ty)?;
+        let skel_id = self
+            .table
+            .node_skeleton(&def_name)
+            .ok_or_else(|| emission("missing product skeleton"))?
+            .0;
+        let public = self.is_public(ty);
         let rt = self.runtime_name.clone();
         let type_ref = self.type_ref(ty);
         let specs = list(self.payload(self.shape(ty)?)?, "fields")?.to_vec();
@@ -785,14 +1178,15 @@ impl Emitter {
             wire: String::new(),
             name: "extra".to_owned(),
             java_type: "Map<String,WireValue>".to_owned(),
-            read: format!("{rt}.extras(object,KNOWN)"),
             write: String::new(),
             reference: self.reference_of(ty)?,
         });
-        let known_names: Vec<String> = specs
-            .iter()
-            .map(|spec| text(spec, "wire_name").map(quote))
-            .collect::<Result<_>>()?;
+        let meta_wires: Vec<String> = self
+            .table
+            .meta(&def_name)
+            .map(|meta| meta.fields.iter().map(|(wire, _)| quote(wire)).collect())
+            .ok_or_else(|| emission("missing product wire meta"))?;
+        self.ensure_product_skeleton(skel_id, meta_wires.len());
         line(
             &mut self.out,
             &format!("  public static final class {name} {{"),
@@ -800,51 +1194,81 @@ impl Emitter {
         line(
             &mut self.out,
             &format!(
-                "    private static final Set<String> KNOWN=Set.of({});",
-                known_names.join(",")
+                "    private static final String[] WIRE_NAMES=new String[]{{{}}};",
+                meta_wires.join(",")
             ),
         );
+        line(
+            &mut self.out,
+            &format!(
+                "    private static final Set<String> KNOWN=Set.of({});",
+                meta_wires.join(",")
+            ),
+        );
+        let (_, known) = fields
+            .split_last()
+            .ok_or_else(|| emission("product fields"))?;
+        let comma = if known.is_empty() { "" } else { "," };
         self.data_class(
             &name,
             &fields,
             "      this.extra=Collections.unmodifiableMap(new LinkedHashMap<>(extra));",
             false,
             true,
+            !public,
+            &type_ref,
         )?;
-        let mut local = "result".to_owned();
-        while fields.iter().any(|field| field.name == local) {
-            local.push('_');
-        }
-        line(&mut self.out, &format!("    public static {name} of({}) throws ValueRejection {{ extra={rt}.copyExtra(extra,KNOWN,{type_ref}); {name} {local}=new {name}({}); {rt}.CONTEXT.validate({type_ref},{local}.rawWire()); return {local}; }}", parameters(&fields), arguments(&fields)));
-        let (_, known) = fields
-            .split_last()
-            .ok_or_else(|| emission("product fields"))?;
-        let comma = if known.is_empty() { "" } else { "," };
-        line(&mut self.out, &format!("    public static {name} of({}) throws ValueRejection {{ return of({}{comma}Map.of()); }}", parameters(known), arguments(known)));
-        let reads: Vec<String> = fields.iter().map(|field| field.read.clone()).collect();
-        line(&mut self.out, &format!("    private static {name} decoded(necoherence.semantic.Checked checked,WireValue value) throws ValueRejection {{ ObjectValue object=(ObjectValue)value; return new {name}({},object.members().stream().map(Member::key).toList()); }}", reads.join(",")));
-        self.common_decode(&name, ty)?;
-        let mut list_local = "_fields".to_owned();
-        while fields.iter().any(|field| field.name == list_local) {
-            list_local.push('_');
-        }
-        line(&mut self.out, &format!("    private WireValue rawWire() throws ValueRejection {{ List<Member> {list_local}=new ArrayList<>();"));
-        for field in known {
+        if public {
+            let mut local = "result".to_owned();
+            while fields.iter().any(|field| field.name == local) {
+                local.push('_');
+            }
+            let rt_comma = if fields.is_empty() { "" } else { "," };
+            let known_rt_comma = if known.is_empty() { "" } else { "," };
+            line(&mut self.out, &format!("    public static {name} of(Runtime _rt{rt_comma}{}) throws ValueRejection {{ extra={rt}.copyExtra(extra,KNOWN,{type_ref}); {name} {local}=new {name}({}); _rt.context.validate({type_ref},{local}.rawWire(_rt)); return {local}; }}", parameters(&fields), arguments(&fields)));
+            line(&mut self.out, &format!("    public static {name} of(Runtime _rt{known_rt_comma}{}) throws ValueRejection {{ return of(_rt{known_rt_comma}{}{comma}Map.of()); }}", parameters(known), arguments(known)));
+        } else {
             line(
                 &mut self.out,
                 &format!(
-                    "      {rt}.put({list_local},{},{});",
-                    quote(&field.wire),
-                    field.write
+                    "    public {name}({}) throws ValueRejection {{ this({}{comma}Map.of()); }}",
+                    parameters(known),
+                    arguments(known)
                 ),
             );
         }
-        line(&mut self.out, &format!("      for(var entry:extra.entrySet()) {list_local}.add(new Member(entry.getKey(),entry.getValue())); return SemanticValues.orderedObject({list_local},_memberOrder); }}"));
-        self.common_encode(ty)?;
+        let mut reader_lambdas = Vec::with_capacity(known.len());
+        let mut ctor_casts = Vec::with_capacity(known.len());
+        for (idx, spec) in specs.iter().enumerate() {
+            let contract = self.graph_contract(field(spec, "slot")?)?;
+            let port = self.port_index(&contract)?;
+            reader_lambdas.push(format!("{rt}::readPort{port}"));
+            let java_ty = known
+                .get(idx)
+                .ok_or_else(|| emission("product field index"))?
+                .java_type
+                .as_str();
+            ctor_casts.push(format!("({java_ty})_vals[{idx}]"));
+        }
+        let ctor_args = if ctor_casts.is_empty() {
+            "_extra,_order".to_owned()
+        } else {
+            format!("{},_extra,_order", ctor_casts.join(","))
+        };
+        line(&mut self.out, &format!("    @SuppressWarnings(\"unchecked\") private static {name} decoded(Runtime _rt,necoherence.semantic.Checked checked,WireValue value) throws ValueRejection {{ return {rt}.readSkelProduct_{skel_id}(_rt,value,KNOWN,WIRE_NAMES,new {rt}.SlotReader[]{{{}}},(_vals,_extra,_order)->new {name}({ctor_args})); }}", reader_lambdas.join(",")));
+        if public {
+            self.common_decode(&name, ty)?;
+        }
+        let slot_writes: Vec<String> = known.iter().map(|field| field.write.clone()).collect();
+        line(&mut self.out, &format!("    private WireValue rawWire(Runtime _rt) throws ValueRejection {{ return {rt}.writeSkelProduct_{skel_id}(WIRE_NAMES,List.of({}),extra,_memberOrder); }}", slot_writes.join(",")));
+        if public {
+            self.common_encode(ty)?;
+        }
         line(&mut self.out, "  }");
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn data_class(
         &mut self,
         name: &str,
@@ -852,6 +1276,8 @@ impl Emitter {
         special: &str,
         validate_ports: bool,
         ordered: bool,
+        public_ordered_ctor: bool,
+        type_ref: &str,
     ) -> Result<()> {
         let rt = self.runtime_name.clone();
         for field in fields {
@@ -865,14 +1291,35 @@ impl Emitter {
                 &mut self.out,
                 "    private final List<String> _memberOrder;",
             );
-            line(
-                &mut self.out,
-                &format!(
-                    "    private {name}({}) throws ValueRejection {{ this({},List.of()); }}",
-                    parameters(fields),
-                    arguments(fields)
-                ),
-            );
+            if public_ordered_ctor {
+                let forwarded: Vec<String> = fields
+                    .iter()
+                    .map(|field| {
+                        if field.name == "extra" {
+                            format!("{rt}.copyExtra(extra,KNOWN,{type_ref})")
+                        } else {
+                            field.name.clone()
+                        }
+                    })
+                    .collect();
+                line(
+                    &mut self.out,
+                    &format!(
+                        "    public {name}({}) throws ValueRejection {{ this({},List.of()); }}",
+                        parameters(fields),
+                        forwarded.join(",")
+                    ),
+                );
+            } else {
+                line(
+                    &mut self.out,
+                    &format!(
+                        "    private {name}({}) throws ValueRejection {{ this({},List.of()); }}",
+                        parameters(fields),
+                        arguments(fields)
+                    ),
+                );
+            }
         }
         let order = if ordered {
             ",List<String> _memberOrder"
@@ -918,7 +1365,7 @@ impl Emitter {
         if validate_ports {
             line(
                 &mut self.out,
-                "    public void validate() throws ValueRejection {",
+                "    public void validate(Runtime _rt) throws ValueRejection {",
             );
             for field in fields {
                 line(&mut self.out, &format!("      {};", field.write));
@@ -929,27 +1376,24 @@ impl Emitter {
     }
 
     fn common_decode(&mut self, name: &str, ty: usize) -> Result<()> {
-        let rt = self.runtime_name.clone();
         let type_ref = self.type_ref(ty);
-        line(&mut self.out, &format!("    public static {name} fromWire(WireValue value) throws ValueRejection {{ necoherence.semantic.Checked checked={rt}.CONTEXT.check({type_ref},value); return decoded(checked,value); }}"));
-        line(&mut self.out, &format!("    public static {name} decode(String text) throws ValueRejection {{ necoherence.semantic.Checked checked={rt}.CONTEXT.decodeChecked({type_ref},text); return decoded(checked,checked.value()); }}"));
-        line(&mut self.out, &format!("    public static {name} decodeWithDefaults(String text) throws ValueRejection {{ necoherence.semantic.Checked checked={rt}.CONTEXT.decodeCheckedWithDefaults({type_ref},text); return decoded(checked,checked.value()); }}"));
+        line(&mut self.out, &format!("    public static {name} fromWire(Runtime _rt,WireValue value) throws ValueRejection {{ necoherence.semantic.Checked checked=_rt.context.check({type_ref},value); return decoded(_rt,checked,value); }}"));
+        line(&mut self.out, &format!("    public static {name} decode(Runtime _rt,String text) throws ValueRejection {{ necoherence.semantic.Checked checked=_rt.context.decodeChecked({type_ref},text); return decoded(_rt,checked,checked.value()); }}"));
+        line(&mut self.out, &format!("    public static {name} decodeWithDefaults(Runtime _rt,String text) throws ValueRejection {{ necoherence.semantic.Checked checked=_rt.context.decodeCheckedWithDefaults({type_ref},text); return decoded(_rt,checked,checked.value()); }}"));
         Ok(())
     }
 
     fn common_encode(&mut self, ty: usize) -> Result<()> {
-        let rt = self.runtime_name.clone();
         let type_ref = self.type_ref(ty);
-        line(&mut self.out, &format!("    public WireValue wire() throws ValueRejection {{ WireValue value=rawWire(); {rt}.CONTEXT.validate({type_ref},value); return value; }}"));
-        line(&mut self.out, "    public String encode() throws ValueRejection { return SemanticValues.encodeWire(wire()); }");
+        line(&mut self.out, &format!("    public WireValue wire(Runtime _rt) throws ValueRejection {{ WireValue value=rawWire(_rt); _rt.context.validate({type_ref},value); return value; }}"));
+        line(&mut self.out, "    public String encode(Runtime _rt) throws ValueRejection { return SemanticValues.encodeWire(wire(_rt)); }");
         Ok(())
     }
 
     fn opaque_carrier(&mut self, ty: usize) -> Result<()> {
         let name = self.name(ty)?;
-        let rt = self.runtime_name.clone();
         let type_ref = self.type_ref(ty);
-        line(&mut self.out, &format!("  public static final class {name} {{ private final WireValue value; private {name}(WireValue value){{this.value=value;}} public static {name} fromWire(WireValue value) throws ValueRejection {{ {rt}.CONTEXT.validate({type_ref},value); return new {name}(value); }} private static {name} decoded(necoherence.semantic.Checked checked,WireValue value){{return new {name}(value);}} public WireValue value(){{return value;}} private WireValue rawWire(){{return value;}} public String encode() throws ValueRejection {{ {rt}.CONTEXT.validate({type_ref},value); return SemanticValues.encodeWire(value); }} }}"));
+        line(&mut self.out, &format!("  public static final class {name} {{ private final WireValue value; private {name}(WireValue value){{this.value=value;}} public static {name} fromWire(Runtime _rt,WireValue value) throws ValueRejection {{ _rt.context.validate({type_ref},value); return new {name}(value); }} private static {name} decoded(Runtime _rt,necoherence.semantic.Checked checked,WireValue value){{return new {name}(value);}} public WireValue value(){{return value;}} private WireValue rawWire(Runtime _rt){{return value;}} public String encode(Runtime _rt) throws ValueRejection {{ _rt.context.validate({type_ref},value); return SemanticValues.encodeWire(value); }} }}"));
         Ok(())
     }
 
@@ -961,6 +1405,7 @@ impl Emitter {
 
     fn array(&mut self, ty: usize) -> Result<()> {
         let name = self.name(ty)?;
+        let public = self.is_public(ty);
         let rt = self.runtime_name.clone();
         let type_ref = self.type_ref(ty);
         let item_contract = field(self.payload(self.shape(ty)?)?, "item")?;
@@ -972,19 +1417,17 @@ impl Emitter {
         } else {
             item_storage.clone()
         };
-        let item_read = if nullable {
-            format!(
-                "item instanceof NullValue ? new Null<>() : new NonNull<>({rt}.read{item}(checked,item))"
-            )
+        let item_read = self.read_expr_at(item, "_c0", "_v0", 1)?;
+        let item_write = self.write_expr_at(item, "_w0", 1)?;
+        let decode_list = if nullable {
+            format!("{rt}.readSkelNullableArray(_rt,checked,value,(_r0,_c0,_v0)->{item_read})")
         } else {
-            format!("{rt}.read{item}(checked,item)")
+            format!("{rt}.readSkelArray(_rt,checked,value,(_r0,_c0,_v0)->{item_read})")
         };
-        let item_write = if nullable {
-            format!(
-                "item instanceof Null<{item_storage}> ? new NullValue() : {rt}.write{item}(((NonNull<{item_storage}>)item).value())"
-            )
+        let encode_list = if nullable {
+            format!("{rt}.writeSkelNullableArray(_rt,{type_ref},items,(_rw0,_w0)->{item_write})")
         } else {
-            format!("{rt}.write{item}(item)")
+            format!("{rt}.writeSkelArray(_rt,{type_ref},items,(_rw0,_w0)->{item_write})")
         };
         line(
             &mut self.out,
@@ -994,22 +1437,41 @@ impl Emitter {
             &mut self.out,
             &format!("    private final List<{item_type}> items;"),
         );
-        line(&mut self.out, &format!("    private {name}(List<{item_type}> items) throws ValueRejection {{ {rt}.nonNull(items,{type_ref},List.of()); for(int i=0;i<items.size();i++) {rt}.nonNull(items.get(i),{type_ref},List.of(SemanticValues.variant(\"Index\",new StringValue(Integer.toString(i))))); this.items=List.copyOf(items); }}"));
-        line(&mut self.out, &format!("    public static {name} of(List<{item_type}> items) throws ValueRejection {{ {name} result=new {name}(items); {rt}.CONTEXT.validate({type_ref},result.rawWire()); return result; }}"));
-        line(&mut self.out, &format!("    private static {name} decoded(necoherence.semantic.Checked checked,WireValue value) throws ValueRejection {{ List<{item_type}> items=new ArrayList<>(); for(WireValue item:((ArrayValue)value).items()) items.add({item_read}); return new {name}(items); }}"));
-        self.common_decode(&name, ty)?;
+        let ctor_vis = if public { "private" } else { "public" };
+        line(&mut self.out, &format!("    {ctor_vis} {name}(List<{item_type}> items) throws ValueRejection {{ {rt}.nonNull(items,{type_ref},List.of()); for(int i=0;i<items.size();i++) {rt}.nonNull(items.get(i),{type_ref},List.of(SemanticValues.variant(\"Index\",new StringValue(Integer.toString(i))))); this.items=List.copyOf(items); }}"));
+        if public {
+            line(&mut self.out, &format!("    public static {name} of(Runtime _rt,List<{item_type}> items) throws ValueRejection {{ {name} result=new {name}(items); _rt.context.validate({type_ref},result.rawWire(_rt)); return result; }}"));
+        }
+        line(&mut self.out, &format!("    private static {name} decoded(Runtime _rt,necoherence.semantic.Checked checked,WireValue value) throws ValueRejection {{ return new {name}({decode_list}); }}"));
+        if public {
+            self.common_decode(&name, ty)?;
+        }
         line(
             &mut self.out,
             &format!("    public List<{item_type}> items() {{ return items; }}"),
         );
-        line(&mut self.out, &format!("    private WireValue rawWire() throws ValueRejection {{ List<WireValue> values=new ArrayList<>(); for({item_type} item:items) values.add({item_write}); return new ArrayValue(values); }}"));
-        self.common_encode(ty)?;
+        line(
+            &mut self.out,
+            &format!(
+                "    private WireValue rawWire(Runtime _rt) throws ValueRejection {{ return {encode_list}; }}"
+            ),
+        );
+        if public {
+            self.common_encode(ty)?;
+        }
         line(&mut self.out, "  }");
         Ok(())
     }
 
     fn union(&mut self, ty: usize) -> Result<()> {
         let name = self.name(ty)?;
+        let def_name = self.definition_name(ty)?;
+        let skel_id = self
+            .table
+            .node_skeleton(&def_name)
+            .ok_or_else(|| emission("missing union skeleton"))?
+            .0;
+        let public = self.is_public(ty);
         let rt = self.runtime_name.clone();
         let type_ref = self.type_ref(ty);
         let branches = list(self.payload(self.shape(ty)?)?, "branches")?.to_vec();
@@ -1019,13 +1481,23 @@ impl Emitter {
                 &format!("  public static final class {name} {{"),
             );
             line(&mut self.out, &format!("    private {name}() {{}}"));
-            line(&mut self.out, &format!("    private WireValue rawWire() throws ValueRejection {{ throw new ValueRejection({type_ref},List.of(),SimpleValueCondition.NO_BRANCH_SELECTED,List.of(),new NullSlot<>()); }}"));
-            line(&mut self.out, &format!("    private static {name} decoded(necoherence.semantic.Checked checked,WireValue value) throws ValueRejection {{ throw new ValueRejection({type_ref},List.of(),SimpleValueCondition.NO_BRANCH_SELECTED,List.of(),new Present<>(necoherence.semantic.WireJson.fromWire(value))); }}"));
-            self.common_decode(&name, ty)?;
-            self.common_encode(ty)?;
+            line(&mut self.out, &format!("    private WireValue rawWire(Runtime _rt) throws ValueRejection {{ throw new ValueRejection({type_ref},List.of(),SimpleValueCondition.NO_BRANCH_SELECTED,List.of(),new NullSlot<>()); }}"));
+            line(&mut self.out, &format!("    private static {name} decoded(Runtime _rt,necoherence.semantic.Checked checked,WireValue value) throws ValueRejection {{ throw new ValueRejection({type_ref},List.of(),SimpleValueCondition.NO_BRANCH_SELECTED,List.of(),new Present<>(necoherence.semantic.WireJson.fromWire(value))); }}"));
+            if public {
+                self.common_decode(&name, ty)?;
+                self.common_encode(ty)?;
+            }
             line(&mut self.out, "  }");
             return Ok(());
         }
+        let internal_flags: Vec<bool> = match self.table.shape(crate::skeleton::SkeletonId(skel_id))
+        {
+            Some(crate::skeleton::SkeletonShape::TaggedUnion {
+                branches: skel_branches,
+            }) => skel_branches.iter().map(|b| b.internal_tag).collect(),
+            _ => return Err(emission("union skeleton mismatch")),
+        };
+        self.ensure_union_skeleton(skel_id, &internal_flags);
         let mut variants = Vec::new();
         for index in 0..branches.len() {
             let variant = format!("{name}Branch{index}");
@@ -1042,34 +1514,35 @@ impl Emitter {
         line(&mut self.out, &format!("    private {name}() {{}}"));
         line(
             &mut self.out,
-            "    abstract WireValue rawWire() throws ValueRejection;",
+            "    abstract WireValue rawWire(Runtime _rt) throws ValueRejection;",
         );
-        line(&mut self.out, &format!("    private static {name} decoded(necoherence.semantic.Checked checked,WireValue value) throws ValueRejection {{ switch({rt}.CONTEXT.selectBranch({type_ref},value)) {{"));
+        let mut branch_readers = Vec::with_capacity(branches.len());
         for (index, branch) in branches.iter().enumerate() {
             let target = self.index_of(text(field(branch, "target")?, "definition_name")?)?;
-            line(
-                &mut self.out,
-                &format!(
-                    "      case {index}: return new {name}Branch{index}({rt}.read{target}(checked,value));"
-                ),
-            );
+            let read = self.read_expr_at(target, "_uc", "_uv", 1)?;
+            branch_readers.push(format!("(_ur,_uc,_uv)->new {name}Branch{index}({read})"));
         }
-        line(&mut self.out, &format!("      default: throw new ValueRejection({type_ref},List.of(),SimpleValueCondition.NO_BRANCH_SELECTED,List.of(),new Present<>(necoherence.semantic.WireJson.fromWire(value))); }} }}"));
-        self.common_decode(&name, ty)?;
-        self.common_encode(ty)?;
+        line(
+            &mut self.out,
+            &format!(
+                "    private static {name} decoded(Runtime _rt,necoherence.semantic.Checked checked,WireValue value) throws ValueRejection {{ return {rt}.readSkelUnion_{skel_id}(_rt,checked,{type_ref},value,List.of({})); }}",
+                branch_readers.join(",")
+            ),
+        );
+        if public {
+            self.common_decode(&name, ty)?;
+            self.common_encode(ty)?;
+        }
         line(&mut self.out, "  }");
         for (index, branch) in branches.iter().enumerate() {
             let target = self.index_of(text(field(branch, "target")?, "definition_name")?)?;
             let variant = format!("{name}Branch{index}");
             let java_type = self.storage(target)?;
-            let encoded = if tag(field(branch, "selector")?)? == "InternalTag" {
-                format!(
-                    "{rt}.tagged({type_ref},{rt}.write{target}(value),{})",
-                    quote(text(branch, "wire_tag")?)
-                )
-            } else {
-                format!("{rt}.write{target}(value)")
-            };
+            let write = self.write_expr(target, "value")?;
+            let encoded = format!(
+                "{rt}.writeSkelUnion_{skel_id}({type_ref},{index},{},{write})",
+                quote(text(branch, "wire_tag")?)
+            );
             line(
                 &mut self.out,
                 &format!("  public static final class {variant} extends {name} {{"),
@@ -1078,15 +1551,19 @@ impl Emitter {
                 &mut self.out,
                 &format!("    private final {java_type} value;"),
             );
-            line(&mut self.out, &format!("    private {variant}({java_type} value) throws ValueRejection {{ this.value={rt}.nonNull(value,{type_ref},List.of()); }}"));
-            line(&mut self.out, &format!("    public static {variant} of({java_type} value) throws ValueRejection {{ {variant} result=new {variant}(value); {rt}.CONTEXT.validate({type_ref},result.rawWire()); return result; }}"));
+            if public {
+                line(&mut self.out, &format!("    private {variant}({java_type} value) throws ValueRejection {{ this.value={rt}.nonNull(value,{type_ref},List.of()); }}"));
+                line(&mut self.out, &format!("    public static {variant} of(Runtime _rt,{java_type} value) throws ValueRejection {{ {variant} result=new {variant}(value); _rt.context.validate({type_ref},result.rawWire(_rt)); return result; }}"));
+            } else {
+                line(&mut self.out, &format!("    public {variant}({java_type} value) throws ValueRejection {{ this.value={rt}.nonNull(value,{type_ref},List.of()); }}"));
+            }
             line(
                 &mut self.out,
                 &format!("    public {java_type} value() {{ return value; }}"),
             );
             line(
                 &mut self.out,
-                &format!("    WireValue rawWire() throws ValueRejection {{ return {encoded}; }}"),
+                &format!("    WireValue rawWire(Runtime _rt) throws ValueRejection {{ return {encoded}; }}"),
             );
             line(&mut self.out, "  }");
         }
@@ -1094,34 +1571,44 @@ impl Emitter {
     }
 
     pub(super) fn port_codec(&mut self, contract: &Contract, id: usize) -> Result<()> {
-        let rt = self.runtime_name.clone();
         let ty = contract.ty;
         let type_ref = self.type_ref(ty);
         let storage = self.storage(ty)?;
         let native = self.native_port(contract)?;
         let (required, nullable) = (contract.required, contract.nullable);
-        self.runtime_line(&format!("  private static {native} readPort{id}(Slot<WireValue> value) throws ValueRejection {{ necoherence.semantic.Checked checked={rt}.CONTEXT.checkSlot({type_ref},{required},{nullable},value);"));
+        let read_scalar = self.read_expr(ty, "checked", "scalar(value)")?;
+        self.runtime_line(&format!("  private static {native} readPort{id}(Runtime _rt,Slot<WireValue> value) throws ValueRejection {{ necoherence.semantic.Checked checked=_rt.context.checkSlot({type_ref},{required},{nullable},value);"));
         if required && !nullable {
-            self.runtime_line(&format!("    return read{ty}(checked,scalar(value));"));
+            self.runtime_line(&format!("    return {read_scalar};"));
         } else if required {
-            self.runtime_line(&format!("    return value instanceof NullSlot<WireValue> ? new Null<>() : new NonNull<>(read{ty}(checked,scalar(value)));"));
+            self.runtime_line(&format!("    return value instanceof NullSlot<WireValue> ? new Null<>() : new NonNull<>({read_scalar});"));
         } else if !nullable {
-            self.runtime_line(&format!("    return value instanceof Absent<WireValue> ? Optional.empty() : Optional.of(read{ty}(checked,scalar(value)));"));
+            self.runtime_line(&format!("    return value instanceof Absent<WireValue> ? Optional.empty() : Optional.of({read_scalar});"));
         } else {
-            self.runtime_line(&format!("    if(value instanceof Absent<WireValue>) return new Absent<>(); if(value instanceof NullSlot<WireValue>) return new NullSlot<>(); return new Present<>(read{ty}(checked,scalar(value)));"));
+            self.runtime_line(&format!("    if(value instanceof Absent<WireValue>) return new Absent<>(); if(value instanceof NullSlot<WireValue>) return new NullSlot<>(); return new Present<>({read_scalar});"));
         }
         self.runtime_line("  }");
-        self.runtime_line(&format!("  private static Slot<WireValue> wirePort{id}({native} value) throws ValueRejection {{ nonNull(value,{type_ref},List.of()); Slot<WireValue> result;"));
+        self.runtime_line(&format!("  private static Slot<WireValue> wirePort{id}(Runtime _rt,{native} value) throws ValueRejection {{ nonNull(value,{type_ref},List.of()); Slot<WireValue> result;"));
         if required && !nullable {
-            self.runtime_line(&format!("    result=new Present<>(write{ty}(value));"));
+            let write = self.write_expr(ty, "value")?;
+            self.runtime_line(&format!("    result=new Present<>({write});"));
         } else if required {
-            self.runtime_line(&format!("    result=value instanceof Null<{storage}> ? new NullSlot<>() : new Present<>(write{ty}((({}<{storage}>)value).value()));", "NonNull"));
+            let write = self.write_expr(ty, &format!("((NonNull<{storage}>)value).value()"))?;
+            self.runtime_line(&format!(
+                "    result=value instanceof Null<{storage}> ? new NullSlot<>() : new Present<>({write});"
+            ));
         } else if !nullable {
-            self.runtime_line(&format!("    result=value.isEmpty() ? new Absent<>() : new Present<>(write{ty}(value.get()));"));
+            let write = self.write_expr(ty, "value.get()")?;
+            self.runtime_line(&format!(
+                "    result=value.isEmpty() ? new Absent<>() : new Present<>({write});"
+            ));
         } else {
-            self.runtime_line(&format!("    result=wireSlot(value,{rt}::write{ty});"));
+            let write = self.write_expr(ty, "_p")?;
+            self.runtime_line(&format!(
+                "    result=wireSlot(_rt,value,(_rw,_p)->{write});"
+            ));
         }
-        self.runtime_line(&format!("    {rt}.CONTEXT.validateSlot({type_ref},{required},{nullable},result); return result; }}"));
+        self.runtime_line(&format!("    _rt.context.validateSlot({type_ref},{required},{nullable},result); return result; }}"));
         self.runtime_line(&format!(
             "  private static Slot<{storage}> liftPort{id}({native} value) {{"
         ));
@@ -1160,8 +1647,7 @@ impl Emitter {
                 wire: port.id.clone(),
                 name: java.clone(),
                 java_type: self.native_port(&port.contract)?,
-                read: String::new(),
-                write: format!("{rt}.wirePort{index}({java})"),
+                write: format!("{rt}.wirePort{index}(_rt,{java})"),
                 reference: self.reference_of(port.contract.ty)?,
             });
         }
@@ -1169,12 +1655,13 @@ impl Emitter {
             &mut self.out,
             &format!("  public static final class {name}{extension} {{"),
         );
-        self.data_class(name, &fields, "", true, false)?;
+        self.data_class(name, &fields, "", true, false, false, "")?;
         let mut local = "result".to_owned();
         while fields.iter().any(|field| field.name == local) {
             local.push('_');
         }
-        line(&mut self.out, &format!("    public static {name} of({}) throws ValueRejection {{ {name} {local}=new {name}({}); {local}.validate(); return {local}; }}", parameters(&fields), arguments(&fields)));
+        let rt_comma = if fields.is_empty() { "" } else { "," };
+        line(&mut self.out, &format!("    public static {name} of(Runtime _rt{rt_comma}{}) throws ValueRejection {{ {name} {local}=new {name}({}); {local}.validate(_rt); return {local}; }}", parameters(&fields), arguments(&fields)));
         if !extra_methods.is_empty() {
             line(&mut self.out, extra_methods);
         }

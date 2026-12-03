@@ -31,7 +31,7 @@ Necoherence は、入出力に型を付けた操作を宣言して実行し、�
 対象言語は次の 6 言語です。
 
 - [Lean](packages/lean/)
-- [Python](packages/python/adapter/): Python 3.14 以降に対応
+- [Python](packages/python/adapter/): Python 3.12 以降に対応
 - [Rust](packages/rust/adapter/)
 - [TypeScript](packages/typescript/adapter/)
 - [Java](packages/java/adapter/): Java 21 に対応

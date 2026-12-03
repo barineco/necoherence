@@ -3,9 +3,8 @@
 
 """Revision-aware state transition utilities for Python.
 
-Eleven shared feature families: core, call, iteration, store, record,
-reconcile, request progression, dynamic admission, step transition, file
-effect, network effect.
+Public surface: core state, effect, typed mapping, signature admission,
+semantic composition, and generated code runtime modules.
 
 Public names load their module when first used.
 """
@@ -229,6 +228,10 @@ if TYPE_CHECKING:
     )
     from .type_signatures import (
         TypeSignatureLibrary, ExpectedSignatureBasis, GoalObservations, CheckedSignatureGeneration,
+        CheckedMaterializationScope, DefinitionKind, GenerationBasisMismatch, MaterializationLookup, MaterializationManifest,
+        MaterializationRequirement, MaterializationRequirementMismatch, Materialized,
+        MaterializedDefinition, NotMaterialized, UnknownTarget,
+        admit_materialization_requirement, canonical_basis_digest, materialized_scope_digest,
         decode_expected_signature_basis, encode_expected_signature_basis, admit_signature_generation, checkLibrary, checkProfile, decode_diagnostic,
         decode_generation, decode_library, decode_profile, decode_profile_artifact,
         decode_signature_basis, decode_value_condition, encode_diagnostic,
@@ -240,9 +243,7 @@ if TYPE_CHECKING:
         withMember, wrapDecode, wrapEncode,
     )
     from .typed_mapping import *
-    from .typed_mapping import __all__ as _typed_mapping_all
     from .semantic_composition import *
-    from .semantic_composition import __all__ as _semantic_composition_all
     from .signature_composition_wire import (
         CauseBinding,
         check_operation,
@@ -251,8 +252,30 @@ if TYPE_CHECKING:
         signature_contract,
     )
     from . import semantic_execution
+    from .generated_runtime import (
+        DEFAULT_MAX_DECOMPRESSED_BYTES,
+        CompressedAssetDigestMismatch,
+        CompressedDecompressionFailure,
+        CompressedGenerationFailure,
+        CompressedGraphFailure,
+        CompressedInvalidUtf8,
+        CompressedSizeLimitExceeded,
+        GeneratedCompositionRuntime,
+        GeneratedRecord,
+        GeneratedRuntime,
+        GeneratedVariant,
+        RunCompleted,
+        RunPending,
+        RunProgress,
+        StartExecution,
+        admit_compressed_signature_generation,
+        compressed_graph_sha256,
+        gunzip_single_member,
+        python_field_attribute,
+        python_field_attributes,
+    )
 
-__all__ = ['GoalObservations', 'decode_expected_signature_basis', 'encode_expected_signature_basis', 'Accepted', 'AdapterBindingUnavailable', 'AdapterCommand', 'AdapterFailed', 'AdapterFailure',
+__all__ = ['CheckedMaterializationScope', 'CompressedAssetDigestMismatch', 'CompressedDecompressionFailure', 'CompressedGenerationFailure', 'CompressedGraphFailure', 'CompressedInvalidUtf8', 'CompressedSizeLimitExceeded', 'DEFAULT_MAX_DECOMPRESSED_BYTES', 'DefinitionKind', 'GeneratedCompositionRuntime', 'GeneratedRecord', 'GeneratedRuntime', 'GeneratedVariant', 'GenerationBasisMismatch', 'GoalObservations', 'MaterializationLookup', 'MaterializationManifest', 'MaterializationRequirement', 'MaterializationRequirementMismatch', 'Materialized', 'MaterializedDefinition', 'NotMaterialized', 'RunCompleted', 'RunPending', 'RunProgress', 'StartExecution', 'UnknownTarget', 'admit_compressed_signature_generation', 'admit_materialization_requirement', 'canonical_basis_digest', 'compressed_graph_sha256', 'gunzip_single_member', 'materialized_scope_digest', 'python_field_attribute', 'python_field_attributes', 'decode_expected_signature_basis', 'encode_expected_signature_basis', 'Accepted', 'AdapterBindingUnavailable', 'AdapterCommand', 'AdapterFailed', 'AdapterFailure',
  'AdapterResult', 'AdapterSignal', 'AdmissionDecision', 'AdmissionProvenance', 'AdmissionSignal',
  'Applied', 'AppliedResult', 'AppliedSignal', 'Basis', 'BindingSelectionMismatch',
  'BoundaryDiagnosis', 'BoundaryFailed', 'CallRecord', 'CancelCommand', 'CancelDecisionResult',
@@ -331,7 +354,7 @@ __all__ = ['GoalObservations', 'decode_expected_signature_basis', 'encode_expect
  'CompositionInput', 'CompositionInputFailure', 'CompositionPlan',
  'ConstrainedNestedField', 'ConstructionFieldSourceUndefined', 'ConstructionNotProduct',
  'ConstructionRule', 'CyclicConstruction', 'DECLARED_TRANSFORM_FORM',
- 'DeclaredGuard', 'DeclaredTransformForm', 'DefinitionRef', 'DuplicateIdentity', 'EmptyGoal',
+ 'DeclaredGuard', 'DeclaredTransformForm', 'DefinitionRef', 'EmptyGoal',
  'ExactResourceIdentity', 'ExplicitSiteOrderInvalid', 'ExtraFieldReason', 'FailureEmbedding',
  'FailureEmbeddingId', 'FailureEmbeddingOriginUndefined', 'FailureOrigin', 'FailureReturnPlan',
  'FieldConstraint', 'FieldConstraintUnknownField', 'FieldPresence', 'FunctionFailureOrigin',
@@ -366,7 +389,7 @@ __all__ = ['GoalObservations', 'decode_expected_signature_basis', 'encode_expect
  'UnresolvedInclusion', 'UnresolvedObligation', 'UnresolvedProjection', 'UnresolvedType',
  'VALUE_ACCEPTED', 'ValidateGuardKind', 'ValidatedSlot', 'ValueAccepted',
  'ValueDecision', 'ValuePath', 'ValueRef', 'ValueRejected', 'ValueUnresolved', 'VariantAssumption',
- 'VariantGuardArm', 'VariantSelectionUndetermined', 'WitnessEngineFailure', 'WitnessFailure',
+ 'VariantGuardArm', 'VariantSelectionUndetermined', 'WitnessEngineFailure',
  'WrongShape', 'accepts_slot', 'accepts_value', 'prepare_direct_composition', 'project_slot',
  'validate_composition_input', 'validate_slot', 'value_at_path', 'CauseBinding', 'check_operation',
  'decode_problem','prepare_composition_input', 'signature_contract',
@@ -811,8 +834,6 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     'WorldAhead': ('reconcile', 'WorldAhead'),
     'WorldBehind': ('reconcile', 'WorldBehind'),
     'WrongShape': ('semantic_composition', 'WrongShape'),
-    '_semantic_composition_all': ('semantic_composition', '__all__'),
-    '_typed_mapping_all': ('typed_mapping', '__all__'),
     'accepts_slot': ('semantic_composition', 'accepts_slot'),
     'accepts_value': ('semantic_composition', 'accepts_value'),
     'admission_state_configured_safety_limit': ('dynamic_admission', 'admission_state_configured_safety_limit'),
@@ -885,6 +906,40 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     'recurse': ('iteration', 'recurse'),
     'replace': ('files', 'replace'),
     'set_digest': ('files', 'set_digest'),
+    'CheckedMaterializationScope': ('type_signatures', 'CheckedMaterializationScope'),
+    'CompressedAssetDigestMismatch': ('generated_runtime', 'CompressedAssetDigestMismatch'),
+    'CompressedDecompressionFailure': ('generated_runtime', 'CompressedDecompressionFailure'),
+    'CompressedGenerationFailure': ('generated_runtime', 'CompressedGenerationFailure'),
+    'CompressedGraphFailure': ('generated_runtime', 'CompressedGraphFailure'),
+    'CompressedInvalidUtf8': ('generated_runtime', 'CompressedInvalidUtf8'),
+    'CompressedSizeLimitExceeded': ('generated_runtime', 'CompressedSizeLimitExceeded'),
+    'DEFAULT_MAX_DECOMPRESSED_BYTES': ('generated_runtime', 'DEFAULT_MAX_DECOMPRESSED_BYTES'),
+    'DefinitionKind': ('type_signatures', 'DefinitionKind'),
+    'GeneratedCompositionRuntime': ('generated_runtime', 'GeneratedCompositionRuntime'),
+    'GeneratedRecord': ('generated_runtime', 'GeneratedRecord'),
+    'GeneratedRuntime': ('generated_runtime', 'GeneratedRuntime'),
+    'GeneratedVariant': ('generated_runtime', 'GeneratedVariant'),
+    'GenerationBasisMismatch': ('type_signatures', 'GenerationBasisMismatch'),
+    'MaterializationLookup': ('type_signatures', 'MaterializationLookup'),
+    'MaterializationManifest': ('type_signatures', 'MaterializationManifest'),
+    'MaterializationRequirement': ('type_signatures', 'MaterializationRequirement'),
+    'MaterializationRequirementMismatch': ('type_signatures', 'MaterializationRequirementMismatch'),
+    'Materialized': ('type_signatures', 'Materialized'),
+    'MaterializedDefinition': ('type_signatures', 'MaterializedDefinition'),
+    'NotMaterialized': ('type_signatures', 'NotMaterialized'),
+    'RunCompleted': ('generated_runtime', 'RunCompleted'),
+    'RunPending': ('generated_runtime', 'RunPending'),
+    'RunProgress': ('generated_runtime', 'RunProgress'),
+    'StartExecution': ('generated_runtime', 'StartExecution'),
+    'UnknownTarget': ('type_signatures', 'UnknownTarget'),
+    'admit_compressed_signature_generation': ('generated_runtime', 'admit_compressed_signature_generation'),
+    'admit_materialization_requirement': ('type_signatures', 'admit_materialization_requirement'),
+    'canonical_basis_digest': ('type_signatures', 'canonical_basis_digest'),
+    'compressed_graph_sha256': ('generated_runtime', 'compressed_graph_sha256'),
+    'gunzip_single_member': ('generated_runtime', 'gunzip_single_member'),
+    'materialized_scope_digest': ('type_signatures', 'materialized_scope_digest'),
+    'python_field_attribute': ('generated_runtime', 'python_field_attribute'),
+    'python_field_attributes': ('generated_runtime', 'python_field_attributes'),
     'signature_basis': ('type_signatures', 'signature_basis'),
     'signature_contract': ('signature_composition_wire', 'signature_contract'),
     'snapshot_of': ('request_progression', 'snapshot_of'),
@@ -907,7 +962,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 _SUBMODULES = frozenset(['call', 'composition_wire_base', 'core', 'declaration_wire', 'dynamic_admission', 'files',
- 'iteration', 'library_check', 'network_effect', 'persistent', 'profile_wire', 'reconcile',
+ 'generated_runtime', 'iteration', 'library_check', 'network_effect', 'persistent', 'profile_wire', 'reconcile',
  'record', 'request_progression', 'semantic_composition', 'semantic_execution', 'semantic_residual_record',
  'signature_composition_wire', 'signature_values', 'store', 'transition', 'type_signatures',
  'typed_mapping', 'wire_schema'])

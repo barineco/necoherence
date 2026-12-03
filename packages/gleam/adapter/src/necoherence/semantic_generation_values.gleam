@@ -94,7 +94,7 @@ pub fn encode_wire(value: kdl.JsonValue) -> Result(String, ValueCodecFailure) {
   }
 }
 
-fn encode_string(text: String) -> String {
+pub fn encode_string(text: String) -> String {
   let body =
     text
     |> string.to_utf_codepoints

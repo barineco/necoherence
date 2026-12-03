@@ -3,11 +3,8 @@
 
 package necoherence.semantic;
 
-import necoherence.semantic.ExactJson.JsonArr;
 import necoherence.semantic.ExactJson.JsonMember;
-import necoherence.semantic.ExactJson.JsonNull;
 import necoherence.semantic.ExactJson.JsonObj;
-import necoherence.semantic.ExactJson.JsonStr;
 import necoherence.semantic.ExactJson.JsonValue;
 import static necoherence.semantic.SemanticValues.*;
 import java.math.BigInteger;
@@ -17,24 +14,18 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Comparator;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
-import necoherence.composition.SemanticComposition;
 import necoherence.composition.SemanticComposition.CompositionInputFailure;
 import necoherence.composition.SemanticExecution;
-import necoherence.composition.SignatureCompositionWire;
 import necoherence.composition.SemanticComposition.WitnessFailure;
 import neco.quotient.Mismatch;
-import necoherence.semantic.WireFailure.UnknownField;
 import necoherence.semantic.WireFailure.UnknownTag;
 import necoherence.semantic.WireFailure.WireException;
 
@@ -141,6 +132,17 @@ public final class SemanticGeneration {
             catch (WireException error) { throw new GenerationFailure(error.failure().path(), error.failure().toString(), error.failure()); }
         }
         public String encode() { return encodeWire(obj("basis", value, "observations", observations == null ? NIL : observations.value())); }
+        @Override
+        public boolean equals(Object other) {
+            if (this == other) return true;
+            if (!(other instanceof GenerationBasis basis)) return false;
+            return encodeWire(TypeSignatures.ordered(this.value)).equals(encodeWire(TypeSignatures.ordered(basis.value)))
+                    && Objects.equals(this.observations, basis.observations);
+        }
+        @Override
+        public int hashCode() {
+            return Objects.hash(encodeWire(TypeSignatures.ordered(this.value)), this.observations);
+        }
     }
     public static final class CheckedGeneration {
         public final GenerationBasis basis;

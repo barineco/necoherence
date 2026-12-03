@@ -13,7 +13,9 @@ use necoherence::type_signatures::{
     ExpectedSignatureBasis, LibraryCheckFailure, SignatureGenerationBasis,
 };
 use necoherence_composition_solver::wire_admission::verified_signature_derivation;
-use necoherence_generator::renderer::{render_signature_exchange_for, RenderFailure, Target};
+use necoherence_generator::renderer::{
+    render_signature_exchange, RenderFailure, RenderOptions, Target,
+};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Read, Write};
 
@@ -295,7 +297,11 @@ fn context_boundary(expected: &ExpectedSignatureBasis, exchange: &str) -> Value 
 }
 
 fn generator_boundary(expected: &ExpectedSignatureBasis, exchange: &str) -> Value {
-    match render_signature_exchange_for(&Target::Rust, expected, exchange) {
+    let options = RenderOptions {
+        demand: None,
+        graph_asset_name: "outcome.graph.json.gz".into(),
+    };
+    match render_signature_exchange(&Target::Rust, expected, exchange, &options) {
         Ok(_) => json!({"result": "accepted"}),
         Err(RenderFailure::Admission(failure)) => {
             json!({"result": "failed", "failure": admission_failure_value(&failure)})

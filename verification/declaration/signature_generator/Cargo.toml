@@ -3,7 +3,7 @@
 
 [package]
 name = "signature_generator"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 publish = false
 
@@ -13,7 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 necoherence = { path = "../../../packages/rust/adapter" }
-neco-quotient-certificate = "=0.2.0"
+neco-quotient-certificate = "=0.3.0"
 necoherence-generator = { path = "../../../generator/rust" }
 necoherence-composition-solver = { path = "../../../solver/composition/rust" }
 necoherence-verification = { path = "../../../verification/rust" }

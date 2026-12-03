@@ -119,17 +119,18 @@ checksum = "5bd90cad24db8002f60776069814a921ff9f8fa7b42ad7d28dd6ac6b58df3d56"
 
 [[package]]
 name = "neco-quotient-certificate"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb41f1138092d6699a8860e9bd84cb4adb00cd0fd2cbf102f3a8b69bed1bc435"
+checksum = "e64be9ec5b645fc21d895e8bd366170071139f91670bd53a1584941b312b1359"
 
 [[package]]
 name = "neco-quotient-encoding"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce30ca8b8c5e0b40517fa6085923f16fd7f6b3a86c3780d1b5b6d969a4c6bf8d"
+checksum = "8e2df2226af0725cadaaeefd029a2d8cadf91d4aea7fc5322d19c21b87806080"
 dependencies = [
  "neco-json",
+ "neco-quotient-certificate",
  "neco-sha2",
 ]
 
@@ -147,7 +148,7 @@ checksum = "f34d63950b473703f7effb0cf54fe379d96e52ec92f19286ddb70b56192742cd"
 
 [[package]]
 name = "necoherence"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "neco-quotient-application",
  "neco-quotient-certificate",
@@ -163,7 +164,7 @@ dependencies = [
 
 [[package]]
 name = "necoherence-generator"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "neco-quotient-certificate",
  "necoherence",

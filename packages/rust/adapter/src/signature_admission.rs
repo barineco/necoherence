@@ -9,6 +9,12 @@ use neco_quotient_certificate::{
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, OnceLock};
 
+pub use crate::compressed_graph::{
+    admit_compressed_signature_generation, admit_compressed_signature_generation_with_limit,
+    compressed_graph_sha256, CompressedGraphFailure, GenerationBasisMismatch,
+    DEFAULT_MAX_DECOMPRESSED_BYTES,
+};
+
 pub type Result<T> = std::result::Result<T, AdmissionFailure>;
 #[derive(Debug, Clone, PartialEq)]
 pub enum AdmissionFailure {
@@ -446,13 +452,13 @@ pub fn check_type_signatures(l: &TypeSignatureLibrary) -> Result<SemanticGraph> 
 }
 type Observations = Option<crate::goal_observations::GoalObservations>;
 pub type GenerationAdmission = neco_quotient_certificate::Checked<
-    'static,
     String,
     String,
     GenerationCoordinate,
     Observations,
     (),
     GenerationEvidence,
+    String,
 >;
 #[derive(Debug)]
 pub struct CheckedSignatureGeneration {
@@ -874,6 +880,239 @@ pub struct SemanticValueInput {
     pub value: JsonValue,
 }
 
+pub const MATERIALIZATION_SCOPE_SCHEMA: &str = "ncoh-materialization-scope@1";
+const MATERIALIZATION_RULE: &str = "ncoh-materialization-scope@1";
+const MATERIALIZATION_OPERATION: &str = "admit_materialization_requirement";
+
+pub fn materialized_scope_digest(
+    manifest: &crate::type_signatures::MaterializationManifest,
+) -> String {
+    let canonical = crate::type_signatures::MaterializationManifest::canonical(
+        manifest.definitions.iter().cloned(),
+        manifest.entrypoints.iter().cloned(),
+        manifest.public_types.iter().cloned(),
+        manifest.types.iter().cloned(),
+    );
+    let value = serde_json::json!({
+        "definitions": canonical.definitions,
+        "entrypoints": canonical.entrypoints,
+        "public_types": canonical.public_types,
+        "schema": MATERIALIZATION_SCOPE_SCHEMA,
+        "types": canonical.types,
+    });
+    hash(&value)
+}
+
+pub fn canonical_basis_digest(basis: &SignatureGenerationBasis) -> String {
+    let value = serde_json::json!({
+        "entrypoints_sha256": basis.entrypoints_sha256,
+        "graph_sha256": basis.graph_sha256,
+        "library_identity": basis.library_identity,
+        "library_revision": basis.library_revision,
+        "metadata_sha256": basis.metadata_sha256,
+        "observations_sha256": basis.observations_sha256,
+        "problem_sha256": basis.problem_sha256,
+        "profile": {
+            "content_digest": basis.profile.content_digest,
+            "identity": basis.profile.identity,
+            "revision": basis.profile.revision,
+        },
+        "provenance_sha256": basis.provenance_sha256,
+        "signature_schema": basis.signature_schema,
+    });
+    hash(&value)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaterializationScopeEvidence {
+    pub admitted_basis: SignatureGenerationBasis,
+    pub manifest: crate::type_signatures::MaterializationManifest,
+}
+
+fn materialization_digests(
+    basis: &SignatureGenerationBasis,
+    scope_digest: String,
+) -> ProjectionDigests {
+    let mut digests = ProjectionDigests::new();
+    digests.insert(
+        "basis".to_owned(),
+        scoped_digest(canonical_basis_digest(basis)),
+    );
+    digests.insert(
+        "graph".to_owned(),
+        scoped_digest(basis.graph_sha256.clone()),
+    );
+    digests.insert("materialized_scope".to_owned(), scoped_digest(scope_digest));
+    digests
+}
+
+struct MaterializationScopeRule;
+
+impl
+    Rule<
+        String,
+        String,
+        crate::type_signatures::MaterializationRequirement,
+        (),
+        MaterializationScopeEvidence,
+    > for MaterializationScopeRule
+{
+    fn recompute(
+        &self,
+        _source: &neco_quotient_certificate::SourceRef<String, String>,
+        _coordinate: &crate::type_signatures::MaterializationRequirement,
+        _observations: &(),
+        evidence: &MaterializationScopeEvidence,
+    ) -> ProjectionDigests {
+        materialization_digests(
+            &evidence.admitted_basis,
+            materialized_scope_digest(&evidence.manifest),
+        )
+    }
+}
+
+type MaterializationTable = RuleTable<
+    String,
+    String,
+    crate::type_signatures::MaterializationRequirement,
+    (),
+    MaterializationScopeEvidence,
+>;
+
+static MATERIALIZATION_TABLE: OnceLock<MaterializationTable> = OnceLock::new();
+
+fn materialization_table() -> std::result::Result<&'static MaterializationTable, DuplicateRule> {
+    if let Some(table) = MATERIALIZATION_TABLE.get() {
+        return Ok(table);
+    }
+    let rule: Box<
+        dyn Rule<
+                String,
+                String,
+                crate::type_signatures::MaterializationRequirement,
+                (),
+                MaterializationScopeEvidence,
+            > + Send
+            + Sync,
+    > = Box::new(MaterializationScopeRule);
+    let table = RuleTable::new(vec![(MATERIALIZATION_RULE.to_owned(), rule)])?;
+    Ok(MATERIALIZATION_TABLE.get_or_init(|| table))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaterializationRequirementMismatch {
+    pub held: crate::type_signatures::MaterializationRequirement,
+    pub required: crate::type_signatures::MaterializationRequirement,
+    pub mismatch: neco_quotient_certificate::Mismatch<String>,
+}
+
+impl std::fmt::Display for MaterializationRequirementMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "materialization requirement mismatch: {}", self.mismatch)
+    }
+}
+
+impl std::error::Error for MaterializationRequirementMismatch {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MaterializationAdmissionFailure {
+    Mismatch(MaterializationRequirementMismatch),
+    RuleTable(DuplicateRule),
+}
+
+impl std::fmt::Display for MaterializationAdmissionFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Mismatch(mismatch) => write!(f, "{mismatch}"),
+            Self::RuleTable(duplicate) => write!(f, "{duplicate}"),
+        }
+    }
+}
+
+impl std::error::Error for MaterializationAdmissionFailure {}
+
+type MaterializationAdmission = neco_quotient_certificate::Checked<
+    String,
+    String,
+    crate::type_signatures::MaterializationRequirement,
+    (),
+    (),
+    MaterializationScopeEvidence,
+    String,
+>;
+
+#[derive(Debug)]
+pub struct CheckedMaterializationScope {
+    requirement: crate::type_signatures::MaterializationRequirement,
+    admission: MaterializationAdmission,
+}
+
+impl CheckedMaterializationScope {
+    pub fn requirement(&self) -> &crate::type_signatures::MaterializationRequirement {
+        &self.requirement
+    }
+
+    pub fn admission(&self) -> &MaterializationAdmission {
+        &self.admission
+    }
+
+    pub fn manifest(&self) -> &crate::type_signatures::MaterializationManifest {
+        &self.admission.certificate().evidence.manifest
+    }
+}
+
+pub fn admit_materialization_requirement(
+    checked_generation: &CheckedSignatureGeneration,
+    held: &crate::type_signatures::MaterializationRequirement,
+    manifest: crate::type_signatures::MaterializationManifest,
+    expected: &crate::type_signatures::MaterializationRequirement,
+) -> std::result::Result<CheckedMaterializationScope, MaterializationAdmissionFailure> {
+    let table = materialization_table().map_err(MaterializationAdmissionFailure::RuleTable)?;
+    let admitted_basis = checked_generation.input().basis.clone();
+    let canonical_manifest = crate::type_signatures::MaterializationManifest::canonical(
+        manifest.definitions,
+        manifest.entrypoints,
+        manifest.public_types,
+        manifest.types,
+    );
+    let certificate = neco_quotient_certificate::Certificate {
+        rule_revision: MATERIALIZATION_RULE.to_owned(),
+        source: source_of(&held.basis),
+        coordinate: held.clone(),
+        digests: materialization_digests(&held.basis, held.materialized_scope_digest.clone()),
+        residuals: neco_quotient_certificate::ResidualSet::<()>::new([]),
+        observations: (),
+        evidence: MaterializationScopeEvidence {
+            admitted_basis,
+            manifest: canonical_manifest,
+        },
+    };
+    let expectation = neco_quotient_certificate::Expected {
+        rule_revision: MATERIALIZATION_RULE.to_owned(),
+        source: source_of(&expected.basis),
+        coordinate: expected.clone(),
+        observations: (),
+        residuals: neco_quotient_certificate::ResidualSet::<()>::new([]),
+    };
+    let admission = neco_quotient_certificate::admit(
+        table,
+        certificate,
+        expectation,
+        MATERIALIZATION_OPERATION.to_owned(),
+    )
+    .map_err(|mismatch| {
+        MaterializationAdmissionFailure::Mismatch(MaterializationRequirementMismatch {
+            held: held.clone(),
+            required: expected.clone(),
+            mismatch,
+        })
+    })?;
+    Ok(CheckedMaterializationScope {
+        requirement: expected.clone(),
+        admission,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::projection_digests;
@@ -1047,6 +1286,331 @@ mod library_shape_tests {
         assert_eq!(
             metadata_projection_of(&serde_json::json!({"groups": []})),
             Err(shape("$.annotations", "array"))
+        );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod materialization_admission_tests {
+    use super::*;
+    use crate::semantic_types::{
+        IntegerDomain, IntegerDomainBinding, IntegerForm, NumberModel, ProfileRef, SourceIdentity,
+        StringSpec,
+    };
+    use crate::type_signatures::{
+        DefinitionInput, MaterializationManifest, MaterializationRequirement, Shape,
+        SignatureDefinitionShape, SignatureEntrypoint, TypeNodeInput, TypeSignatureLibrary,
+        ValueSemanticProfile,
+    };
+    use neco_quotient_certificate::{Condition, Prerequisite, ProjectionResult, Status};
+
+    fn sample_checked(
+        identity: &str,
+        revision: &str,
+        node_ids: &[&str],
+    ) -> CheckedSignatureGeneration {
+        let profile = ValueSemanticProfile {
+            reference: ProfileRef {
+                identity: "test.profile".into(),
+                revision: "1".into(),
+                content_digest: "a".repeat(64),
+            },
+            source_refs: vec![SourceIdentity {
+                repository: "test".into(),
+                revision: "1".into(),
+                path: "p".into(),
+                content_digest: "b".repeat(64),
+            }],
+            integer_domains: vec![IntegerDomainBinding {
+                name: "i64".into(),
+                reference: ProfileRef {
+                    identity: "test.int".into(),
+                    revision: "1".into(),
+                    content_digest: "c".repeat(64),
+                },
+                range: IntegerDomain::Unbounded,
+                forms: vec![IntegerForm::Number],
+            }],
+            default_integer_domain: "i64".into(),
+            numbers: NumberModel { decimals: false },
+            grapheme_rules: None,
+            format_bindings: vec![],
+            bytes_policy: None,
+            wrappers: vec![],
+            tag: None,
+        };
+        let mut nodes = Vec::new();
+        let mut definitions = Vec::new();
+        let mut entrypoints = Vec::new();
+        for id in node_ids {
+            nodes.push(TypeNodeInput {
+                id: (*id).to_owned(),
+                shape: Shape::String(StringSpec {
+                    format: None,
+                    lengths: vec![],
+                    wrapper: None,
+                    const_value: None,
+                    enum_values: None,
+                    examples: vec![],
+                    default_value: None,
+                }),
+            });
+            let def_id = format!("def_{id}");
+            definitions.push(DefinitionInput {
+                id: def_id.clone(),
+                wire_identity: format!("Def_{id}"),
+                shape: SignatureDefinitionShape::Value((*id).to_owned()),
+            });
+            entrypoints.push(SignatureEntrypoint {
+                identity: format!("goal_{id}"),
+                definition: def_id,
+            });
+        }
+        let library = TypeSignatureLibrary {
+            schema: "ncoh-type-signatures@1".into(),
+            identity: identity.into(),
+            revision: revision.into(),
+            profile,
+            sources: vec![SourceIdentity {
+                repository: "test".into(),
+                revision: "1".into(),
+                path: "p".into(),
+                content_digest: "b".repeat(64),
+            }],
+            provenance: vec![],
+            groups: vec![],
+            annotations: vec![],
+            nodes,
+            definitions,
+        };
+        let input = assemble_signature_generation(library, None, entrypoints).unwrap();
+        let expected = ExpectedSignatureBasis::of_input(&input);
+        admit_signature_generation(&expected, input).unwrap()
+    }
+
+    #[test]
+    fn admit_materialization_verifies_source_coordinate_and_three_digests() {
+        let checked_a = sample_checked("lib.demo", "1", &["alpha", "beta"]);
+        let manifest_s1 = MaterializationManifest::canonical(
+            vec!["def_alpha".into()],
+            vec!["goal_alpha".into()],
+            vec!["alpha".into()],
+            vec!["alpha".into()],
+        );
+        let digest_s1 = materialized_scope_digest(&manifest_s1);
+        let req_s1 = MaterializationRequirement {
+            basis: checked_a.input().basis.clone(),
+            materialized_scope_digest: digest_s1.clone(),
+        };
+
+        let admitted =
+            admit_materialization_requirement(&checked_a, &req_s1, manifest_s1.clone(), &req_s1)
+                .unwrap();
+        assert_eq!(admitted.requirement(), &req_s1);
+        assert_eq!(admitted.manifest(), &manifest_s1);
+
+        let unsorted_manifest = MaterializationManifest {
+            definitions: vec!["def_alpha".into(), "def_alpha".into()],
+            entrypoints: vec!["goal_alpha".into(), "goal_alpha".into()],
+            public_types: vec!["alpha".into(), "alpha".into()],
+            types: vec!["alpha".into(), "alpha".into()],
+        };
+        let admitted_unsorted =
+            admit_materialization_requirement(&checked_a, &req_s1, unsorted_manifest, &req_s1)
+                .unwrap();
+        assert_eq!(admitted_unsorted.manifest(), &manifest_s1);
+
+        let mut req_diff_rev = req_s1.clone();
+        req_diff_rev.basis.library_revision = "2".into();
+        let err_source = admit_materialization_requirement(
+            &checked_a,
+            &req_s1,
+            manifest_s1.clone(),
+            &req_diff_rev,
+        )
+        .unwrap_err();
+        let MaterializationAdmissionFailure::Mismatch(m_source) = err_source else {
+            panic!("expected Mismatch");
+        };
+        assert_eq!(m_source.held, req_s1);
+        assert_eq!(m_source.required, req_diff_rev);
+        assert!(matches!(
+            m_source.mismatch.status_at(Condition::Source),
+            Status::Mismatched
+        ));
+        assert!(matches!(
+            m_source.mismatch.status_at(Condition::Coordinate),
+            Status::UncheckedBySource(_)
+        ));
+
+        let manifest_s2 = MaterializationManifest::canonical(
+            vec!["def_alpha".into(), "def_beta".into()],
+            vec!["goal_alpha".into(), "goal_beta".into()],
+            vec!["alpha".into(), "beta".into()],
+            vec!["alpha".into(), "beta".into()],
+        );
+        let req_s2 = MaterializationRequirement {
+            basis: checked_a.input().basis.clone(),
+            materialized_scope_digest: materialized_scope_digest(&manifest_s2),
+        };
+        let unsorted_s2 = MaterializationManifest {
+            definitions: vec!["def_beta".into(), "def_alpha".into(), "def_beta".into()],
+            entrypoints: vec!["goal_beta".into(), "goal_alpha".into(), "goal_beta".into()],
+            public_types: vec!["beta".into(), "alpha".into(), "beta".into()],
+            types: vec!["beta".into(), "alpha".into(), "beta".into()],
+        };
+        let admitted_unsorted_s2 =
+            admit_materialization_requirement(&checked_a, &req_s2, unsorted_s2, &req_s2).unwrap();
+        assert_eq!(admitted_unsorted_s2.manifest(), &manifest_s2);
+        let err_coord_scope =
+            admit_materialization_requirement(&checked_a, &req_s1, manifest_s1.clone(), &req_s2)
+                .unwrap_err();
+        let MaterializationAdmissionFailure::Mismatch(m_coord_scope) = err_coord_scope else {
+            panic!("expected Mismatch");
+        };
+        assert!(matches!(
+            m_coord_scope.mismatch.status_at(Condition::Source),
+            Status::Matched
+        ));
+        assert!(matches!(
+            m_coord_scope.mismatch.status_at(Condition::Coordinate),
+            Status::Mismatched
+        ));
+
+        let mut req_diff_graph = req_s1.clone();
+        req_diff_graph.basis.graph_sha256 = "f".repeat(64);
+        let err_coord_graph = admit_materialization_requirement(
+            &checked_a,
+            &req_s1,
+            manifest_s1.clone(),
+            &req_diff_graph,
+        )
+        .unwrap_err();
+        let MaterializationAdmissionFailure::Mismatch(m_coord_graph) = err_coord_graph else {
+            panic!("expected Mismatch");
+        };
+        assert!(matches!(
+            m_coord_graph.mismatch.status_at(Condition::Coordinate),
+            Status::Mismatched
+        ));
+
+        let err_tampered_manifest =
+            admit_materialization_requirement(&checked_a, &req_s1, manifest_s2.clone(), &req_s1)
+                .unwrap_err();
+        let MaterializationAdmissionFailure::Mismatch(m_tamper) = err_tampered_manifest else {
+            panic!("expected Mismatch");
+        };
+        assert!(matches!(
+            m_tamper.mismatch.status_at(Condition::Source),
+            Status::Matched
+        ));
+        assert!(matches!(
+            m_tamper.mismatch.status_at(Condition::Coordinate),
+            Status::Matched
+        ));
+        assert!(matches!(
+            m_tamper.mismatch.status_at(Condition::Digest),
+            Status::Mismatched
+        ));
+        let Prerequisite::Established(digests) = m_tamper.mismatch.checks().decode() else {
+            panic!("expected established decode");
+        };
+        assert!(matches!(
+            digests.get("materialized_scope"),
+            Some(ProjectionResult::Different { .. })
+        ));
+        assert!(matches!(
+            digests.get("graph"),
+            Some(ProjectionResult::Matched(_))
+        ));
+
+        let checked_diff_graph = sample_checked("lib.demo", "1", &["alpha", "gamma"]);
+        let err_diff_graph_evidence = admit_materialization_requirement(
+            &checked_diff_graph,
+            &req_s1,
+            manifest_s1.clone(),
+            &req_s1,
+        )
+        .unwrap_err();
+        let MaterializationAdmissionFailure::Mismatch(m_diff_graph) = err_diff_graph_evidence
+        else {
+            panic!("expected Mismatch");
+        };
+        assert!(matches!(
+            m_diff_graph.mismatch.status_at(Condition::Source),
+            Status::Matched
+        ));
+        assert!(matches!(
+            m_diff_graph.mismatch.status_at(Condition::Coordinate),
+            Status::Matched
+        ));
+        let Prerequisite::Established(digests) = m_diff_graph.mismatch.checks().decode() else {
+            panic!("expected established decode");
+        };
+        assert!(matches!(
+            digests.get("graph"),
+            Some(ProjectionResult::Different { .. })
+        ));
+        assert!(matches!(
+            digests.get("basis"),
+            Some(ProjectionResult::Different { .. })
+        ));
+        assert!(matches!(
+            digests.get("materialized_scope"),
+            Some(ProjectionResult::Matched(_))
+        ));
+
+        let checked_same_graph_diff_rev = sample_checked("lib.demo", "2", &["alpha", "beta"]);
+        assert_eq!(
+            checked_same_graph_diff_rev.input().basis.graph_sha256,
+            checked_a.input().basis.graph_sha256
+        );
+        let err_diff_basis_evidence = admit_materialization_requirement(
+            &checked_same_graph_diff_rev,
+            &req_s1,
+            manifest_s1,
+            &req_s1,
+        )
+        .unwrap_err();
+        let MaterializationAdmissionFailure::Mismatch(m_diff_basis) = err_diff_basis_evidence
+        else {
+            panic!("expected Mismatch");
+        };
+        let Prerequisite::Established(digests) = m_diff_basis.mismatch.checks().decode() else {
+            panic!("expected established decode");
+        };
+        assert!(matches!(
+            digests.get("graph"),
+            Some(ProjectionResult::Matched(_))
+        ));
+        assert!(matches!(
+            digests.get("basis"),
+            Some(ProjectionResult::Different { .. })
+        ));
+    }
+
+    #[test]
+    fn materialized_scope_digest_sorts_non_bmp_codepoints_and_deduplicates() {
+        let m1 = MaterializationManifest::canonical(
+            vec!["\u{E000}".into(), "\u{10000}".into(), "a\"b\\c".into()],
+            vec![],
+            vec!["\u{10000}".into(), "\u{E000}".into()],
+            vec!["\u{10000}".into(), "\u{E000}".into(), "\u{E000}".into()],
+        );
+        let m2 = MaterializationManifest::canonical(
+            vec!["a\"b\\c".into(), "\u{10000}".into(), "\u{E000}".into()],
+            vec![],
+            vec!["\u{E000}".into(), "\u{10000}".into()],
+            vec!["\u{E000}".into(), "\u{10000}".into()],
+        );
+        assert_eq!(
+            m1.types,
+            vec!["\u{E000}".to_owned(), "\u{10000}".to_owned()]
+        );
+        assert_eq!(
+            materialized_scope_digest(&m1),
+            materialized_scope_digest(&m2)
         );
     }
 }

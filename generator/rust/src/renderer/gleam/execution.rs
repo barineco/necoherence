@@ -283,11 +283,7 @@ fn provider_value(index: usize, signature: &Value) -> Result<String> {
     ))
 }
 
-pub(super) fn render(
-    problem: &Value,
-    composition_text: &str,
-    names: &Names,
-) -> Result<Vec<String>> {
+pub(super) fn render(problem: &Value, names: &Names) -> Result<Vec<String>> {
     let signatures = list(problem, "signatures")?;
     let initial = list(problem, "initial_inputs")?;
     let goal = field(problem, "goal")?;
@@ -354,15 +350,7 @@ pub(super) fn render(
         lines.extend(provider_conversions(index, signature, names)?);
     }
     lines.extend([
-        "const embedded_composition_wire = ".to_owned() + &quote(composition_text),
-        "fn embedded_composition() -> kdl.JsonValue { let assert Ok(value) = values.parse_wire(embedded_composition_wire) value }".to_owned(),
-        "fn embedded_problem(context: Context) -> #(composition.CompositionInput, List(#(composition.FunctionRef, List(signatures.OutcomeContract)))) {".to_owned(),
-        "  let assert kdl.JsonValueObj(members) = embedded_composition()".to_owned(),
-        "  let assert Ok(problem) = list.key_find(members, \"problem\")".to_owned(),
-        "  let assert Ok(decoded) = signatures.decode_problem(context_library(context), problem)".to_owned(),
-        "  decoded".to_owned(),
-        "}".to_owned(),
-        "fn embedded_causes(context: Context) -> List(#(composition.FunctionRef, List(signatures.OutcomeContract))) { let #(_, causes) = embedded_problem(context) causes }".to_owned(),
+        "fn embedded_causes(context: Context) -> List(#(composition.FunctionRef, List(signatures.OutcomeContract))) { signatures.checked_outcome_causes(context.checked) }".to_owned(),
         "fn provider_list(context: Context, providers: Providers) -> List(runtime.Provider) {".to_owned(),
         "  [".to_owned(),
     ]);

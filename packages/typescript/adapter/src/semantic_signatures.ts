@@ -10,6 +10,8 @@ import type { Checked, Mismatch, ProjectionDigest, ProjectionDigestsInput } from
 import * as E from "./semantic_execution.js";
 import { compositionAdmissionToken } from "./composition_admission_token.js";
 import type * as N from "./network-effect.js";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { DEFAULT_MAX_DECOMPRESSED_BYTES, gunzipSingleMember } from "./gunzip.js";
 
 
 export type TypeId = string;
@@ -39,7 +41,7 @@ export type SignatureGraphemeRules = Omit<V.GraphemeRules, "sources"> & { readon
 export type ValueSemanticProfile = Omit<V.VersionedSemanticProfile, "source_refs" | "grapheme_rules"> & { readonly source_refs: readonly SourceIdentity[]; readonly grapheme_rules: SignatureGraphemeRules | null };
 export interface TypeSignatureLibrary { readonly schema: "ncoh-type-signatures@1"; readonly identity: string; readonly revision: string; readonly profile: ValueSemanticProfile; readonly sources: readonly SourceIdentity[]; readonly provenance: readonly { readonly target: AnnotationTarget; readonly origins: readonly Origin[] }[]; readonly groups: readonly DefinitionGroup[]; readonly annotations: readonly Annotation[]; readonly nodes: readonly { readonly id: TypeId; readonly shape: ValueTypeShape }[]; readonly definitions: readonly SignatureDefinition[]; }
 export interface SignatureGenerationBasis { readonly signature_schema: "ncoh-type-signatures@1"; readonly library_identity: string; readonly library_revision: string; readonly profile: V.ProfileRef; readonly graph_sha256: string; readonly provenance_sha256: string; readonly metadata_sha256: string; readonly problem_sha256: string | null; readonly observations_sha256: string | null; readonly entrypoints_sha256: string; }
-/** 合成の goal が実行結果として観測させる量の族の宣言。成功時の出力、失敗の埋め込み、最終的な資源の要求、中断とネットワーク指示の列、残余 ( residual ) の集合、型付き実行失敗の種類、結果の来歴を定める。 */
+/** Declared observation family for a composition goal. */
 export interface GoalObservations { readonly outputs: readonly unknown[]; readonly failures: readonly unknown[]; readonly final_resources: unknown; readonly effects: readonly string[]; readonly residuals: string; readonly execution_failures: readonly string[]; readonly provenance: string; }
 export interface ExpectedSignatureBasis { readonly basis: SignatureGenerationBasis; readonly observations: GoalObservations | null; }
 export interface SignatureGenerationInput { readonly schema: "ncoh-checked-generation@5"; readonly basis: SignatureGenerationBasis; readonly signatures: TypeSignatureLibrary; readonly composition: unknown | null; readonly entrypoints: readonly { readonly identity: string; readonly definition: DefinitionId }[]; }
@@ -348,7 +350,7 @@ function keptRows(value: unknown, keys: readonly string[], kept: (id: string) =>
   const declared = Array.isArray(value) ? value.filter(item => kept(rowId(item) ?? "")) : [];
   return [...goalRows(declared, keys), ...extra.map(id => Object.fromEntries(keys.map(key => [key, key === "id" ? id : null])))];
 }
-/** 合成の導出の Return 節点が出力する値と失敗の埋め込みから作る観測関数族。Return 節点の集まりが goal の宣言と一致する時に、goal から作る観測関数族と等しい。 */
+/** Build the observation family produced by Return nodes in a composition derivation tree. */
 export function planObservations(composition: unknown): GoalObservations {
   const goal = member(member(composition, "problem"), "goal");
   const returns = planReturns(member(member(member(composition, "derivation"), "plan"), "root"));
@@ -794,4 +796,302 @@ export function prepareCall<A, B>(operation: Pick<OperationContract, "outcomes">
       && binding.outcomeId(prepared.value.value.value) === prepared.value.value.outcome.id
     ? prepared
     : { tag: "Failed", failure: { tag: "InvalidPlan", condition: "undeclared external completion" } };
+}
+
+export const MATERIALIZATION_SCOPE_SCHEMA = "ncoh-materialization-scope@1";
+const MATERIALIZATION_RULE = "ncoh-materialization-scope@1";
+const MATERIALIZATION_PROVENANCE = "admit_materialization_requirement";
+
+export type DefinitionKind = "Value" | "Message" | "Operation" | "Symbol";
+
+export interface MaterializedDefinition {
+  readonly definition_id: DefinitionId;
+  readonly wire_identity: string;
+  readonly kind: DefinitionKind;
+}
+
+export interface NotMaterialized {
+  readonly tag: "NotMaterialized";
+  readonly target_ref: string;
+  readonly materialized_scope_digest: string;
+}
+
+export interface UnknownTarget {
+  readonly tag: "UnknownTarget";
+  readonly target_ref: string;
+}
+
+export type MaterializationLookup<T> =
+  | { readonly tag: "Materialized"; readonly value: T }
+  | NotMaterialized
+  | UnknownTarget;
+
+export interface MaterializationManifest {
+  readonly definitions: readonly string[];
+  readonly entrypoints: readonly string[];
+  readonly public_types: readonly string[];
+  readonly types: readonly string[];
+}
+
+export interface MaterializationRequirement {
+  readonly basis: SignatureGenerationBasis;
+  readonly materialized_scope_digest: string;
+}
+
+export interface MaterializationRequirementMismatch {
+  readonly held: MaterializationRequirement;
+  readonly required: MaterializationRequirement;
+  readonly mismatch: Mismatch<string>;
+}
+
+interface MaterializationScopeEvidence {
+  readonly admitted_basis: SignatureGenerationBasis;
+  readonly manifest: MaterializationManifest;
+}
+
+export type MaterializationAdmission = Checked<
+  string,
+  string,
+  MaterializationRequirement,
+  null,
+  never,
+  MaterializationScopeEvidence
+>;
+
+const materializationScopeToken = Symbol("materialization scope admission");
+
+export class CheckedMaterializationScope {
+  readonly #sealed = true;
+  private constructor(
+    token: symbol,
+    readonly requirement: MaterializationRequirement,
+    readonly admission: MaterializationAdmission,
+    readonly manifest: MaterializationManifest,
+  ) {
+    check(token === materializationScopeToken, "materialization scope authority");
+    Object.freeze(this);
+  }
+
+  static admit(
+    checkedGeneration: CheckedSignatureGeneration,
+    held: MaterializationRequirement,
+    manifest: MaterializationManifest,
+    expected: MaterializationRequirement,
+  ): MaterializationAdmissionResult {
+    check(authority.has(checkedGeneration), "admitted signature generation required");
+    validateMaterializationRequirement(held, "$.held");
+    validateMaterializationRequirement(expected, "$.expected");
+    const frozenHeld = V.deepFreeze(structuredClone(held));
+    const frozenExpected = V.deepFreeze(structuredClone(expected));
+    const canonicalManifest = canonicalMaterializationManifest(manifest);
+    const certificate = {
+      ruleRevision: MATERIALIZATION_RULE,
+      source: { identity: frozenHeld.basis.library_identity, revision: frozenHeld.basis.library_revision },
+      coordinate: frozenHeld,
+      digests: projectionDigests(materializationDigests(frozenHeld.basis, frozenHeld.materialized_scope_digest)),
+      residuals: residualSet([]),
+      observations: null,
+      evidence: { admitted_basis: checkedGeneration.input.basis, manifest: canonicalManifest },
+    };
+    const expectation = {
+      ruleRevision: MATERIALIZATION_RULE,
+      source: { identity: frozenExpected.basis.library_identity, revision: frozenExpected.basis.library_revision },
+      coordinate: frozenExpected,
+      observations: null,
+      residuals: residualSet([]),
+    };
+    const result = admit(materializationTable, certificate, expectation, MATERIALIZATION_PROVENANCE, materializationComparison);
+    if (!result.ok) {
+      return {
+        tag: "Mismatch",
+        mismatch: { held: frozenHeld, required: frozenExpected, mismatch: result.error },
+      };
+    }
+    return {
+      tag: "Admitted",
+      checked: new CheckedMaterializationScope(materializationScopeToken, frozenExpected, result.value, canonicalManifest),
+    };
+  }
+}
+
+export type MaterializationAdmissionResult =
+  | { readonly tag: "Admitted"; readonly checked: CheckedMaterializationScope }
+  | { readonly tag: "Mismatch"; readonly mismatch: MaterializationRequirementMismatch };
+
+function checkStringArrayField(record: Readonly<Record<string, unknown>>, key: string, path: string): readonly string[] {
+  const value = record[key];
+  check(Array.isArray(value), `${path}.${key}: string array required`);
+  for (let i = 0; i < value.length; i += 1) {
+    check(typeof value[i] === "string", `${path}.${key}[${i}]: string required`);
+  }
+  return value as readonly string[];
+}
+
+function asPlainObject(value: unknown, path: string): Readonly<Record<string, unknown>> {
+  check(value !== null && typeof value === "object" && !Array.isArray(value), `${path}: object required`);
+  return value as Readonly<Record<string, unknown>>;
+}
+
+function validateMaterializationManifest(manifest: MaterializationManifest, path: string): MaterializationManifest {
+  const record = asPlainObject(manifest, path);
+  const allowed = new Set(["definitions", "entrypoints", "public_types", "types"]);
+  for (const key of Object.keys(record)) {
+    check(allowed.has(key), `${path}: unexpected field ${key}`);
+  }
+  return {
+    definitions: checkStringArrayField(record, "definitions", path),
+    entrypoints: checkStringArrayField(record, "entrypoints", path),
+    public_types: checkStringArrayField(record, "public_types", path),
+    types: checkStringArrayField(record, "types", path),
+  };
+}
+
+function validateMaterializationRequirement(req: MaterializationRequirement, path: string): void {
+  const record = asPlainObject(req, path);
+  const allowed = new Set(["basis", "materialized_scope_digest"]);
+  for (const key of Object.keys(record)) {
+    check(allowed.has(key), `${path}: unexpected field ${key}`);
+  }
+  check(typeof record["materialized_scope_digest"] === "string", `${path}.materialized_scope_digest: string required`);
+  wireGenerationBasis(req.basis, `${path}.basis`);
+}
+
+function canonicalUniqueStrings(items: readonly string[]): readonly string[] {
+  return [...new Set(items)].sort(V.codePointOrder);
+}
+
+export function canonicalMaterializationManifest(manifest: MaterializationManifest): MaterializationManifest {
+  const checked = validateMaterializationManifest(manifest, "$.manifest");
+  return V.deepFreeze({
+    definitions: canonicalUniqueStrings(checked.definitions),
+    entrypoints: canonicalUniqueStrings(checked.entrypoints),
+    public_types: canonicalUniqueStrings(checked.public_types),
+    types: canonicalUniqueStrings(checked.types),
+  });
+}
+
+export function materializedScopeDigest(manifest: MaterializationManifest): string {
+  const canonical = canonicalMaterializationManifest(manifest);
+  return digest({
+    definitions: canonical.definitions,
+    entrypoints: canonical.entrypoints,
+    public_types: canonical.public_types,
+    schema: MATERIALIZATION_SCOPE_SCHEMA,
+    types: canonical.types,
+  });
+}
+
+export function canonicalBasisDigest(basis: SignatureGenerationBasis): string {
+  wireGenerationBasis(basis, "$.basis");
+  return digest(basis);
+}
+
+function materializationDigests(basis: SignatureGenerationBasis, scopeDigest: string): ProjectionDigestsInput {
+  return {
+    basis: scopedDigest(canonicalBasisDigest(basis)),
+    graph: scopedDigest(basis.graph_sha256),
+    materialized_scope: scopedDigest(scopeDigest),
+  };
+}
+
+const materializationRule = (
+  _source: unknown,
+  _coordinate: unknown,
+  _observations: unknown,
+  evidence: MaterializationScopeEvidence,
+): ProjectionDigestsInput => materializationDigests(evidence.admitted_basis, materializedScopeDigest(evidence.manifest));
+
+const materializationTableResult = RuleTable.create([[MATERIALIZATION_RULE, materializationRule]]);
+check(materializationTableResult.ok, "materialization rule table");
+const materializationTable = materializationTableResult.value;
+
+const materializationComparison = {
+  sameSource: (left: string, right: string) => left === right,
+  sameRevision: (left: string, right: string) => left === right,
+  sameCoordinate: (left: MaterializationRequirement, right: MaterializationRequirement) =>
+    left.materialized_scope_digest === right.materialized_scope_digest && sameJson(left.basis, right.basis),
+  sameObservations: () => true,
+  sameResidual: () => true,
+  identityText: (identity: string) => identity,
+  revisionText: (revision: string) => revision,
+};
+
+export function admitMaterializationRequirement(
+  checkedGeneration: CheckedSignatureGeneration,
+  held: MaterializationRequirement,
+  manifest: MaterializationManifest,
+  expected: MaterializationRequirement,
+): MaterializationAdmissionResult {
+  return CheckedMaterializationScope.admit(checkedGeneration, held, manifest, expected);
+}
+
+export { DEFAULT_MAX_DECOMPRESSED_BYTES, gunzipSingleMember } from "./gunzip.js";
+
+export interface GenerationBasisMismatch {
+  readonly tag: "GenerationBasisMismatch";
+  readonly held: SignatureGenerationBasis;
+  readonly required: SignatureGenerationBasis;
+}
+
+export type CompressedGraphFailure =
+  | { readonly tag: "AssetDigestMismatch"; readonly expected: string; readonly actual: string }
+  | { readonly tag: "Decompression"; readonly detail: string }
+  | { readonly tag: "SizeLimitExceeded"; readonly limit: number; readonly observed: number }
+  | { readonly tag: "InvalidUtf8"; readonly detail: string }
+  | { readonly tag: "Admission"; readonly failure: AdmissionFailure };
+
+export type CompressedGraphAdmission =
+  | { readonly tag: "Admitted"; readonly checked: CheckedSignatureGeneration }
+  | { readonly tag: "Failed"; readonly failure: CompressedGraphFailure };
+
+export function compressedGraphSha256(bytes: Uint8Array): string {
+  return Array.from(sha256(bytes), n => n.toString(16).padStart(2, "0")).join("");
+}
+
+export function verifyGenerationBasis(
+  checked: CheckedSignatureGeneration,
+  expected: ExpectedSignatureBasis,
+): GenerationBasisMismatch | null {
+  check(authority.has(checked), "checked generation authority");
+  if (!sameJson(checked.input.basis, expected.basis)) {
+    return {
+      tag: "GenerationBasisMismatch",
+      held: checked.input.basis,
+      required: expected.basis,
+    };
+  }
+  return null;
+}
+
+export function admitCompressedSignatureGeneration(
+  expected: ExpectedSignatureBasis,
+  expectedAssetSha256: string,
+  compressedBytes: Uint8Array,
+  maxBytes: number = DEFAULT_MAX_DECOMPRESSED_BYTES,
+): CompressedGraphAdmission {
+  const actual = compressedGraphSha256(compressedBytes);
+  if (actual !== expectedAssetSha256) {
+    return {
+      tag: "Failed",
+      failure: { tag: "AssetDigestMismatch", expected: expectedAssetSha256, actual },
+    };
+  }
+  const inflated = gunzipSingleMember(compressedBytes, maxBytes);
+  if (inflated.tag === "Failed") {
+    return { tag: "Failed", failure: inflated.failure };
+  }
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(inflated.bytes);
+  } catch (error) {
+    return {
+      tag: "Failed",
+      failure: { tag: "InvalidUtf8", detail: error instanceof Error ? error.message : String(error) },
+    };
+  }
+  const admitted = admitSignatureGeneration(expected, text);
+  if (admitted.tag === "Failed") {
+    return { tag: "Failed", failure: { tag: "Admission", failure: admitted.failure } };
+  }
+  return admitted;
 }

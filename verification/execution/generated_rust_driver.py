@@ -34,7 +34,7 @@ def exact(value):
 
 
 def carrier(type_id, value):
-    return f"{{let generation=initialize().unwrap();let cx=Context::new(&generation);cx.checked_for::<{type_id}>({exact(value)}).and_then(|checked|{type_id}::read_wire(&cx,checked)).unwrap()}}"
+    return f"{{let generation=initialize_from_bytes(GRAPH_ASSET).unwrap();let cx=initialize(&generation).unwrap();cx.checked_for::<{type_id}>({exact(value)}).and_then(|checked|{type_id}::read_wire(&cx,checked)).unwrap()}}"
 
 
 def typed_slot(type_id, contract, value):
@@ -107,7 +107,7 @@ def slot_output(expression, contract):
     return f'match &{expression}{{None=>json!({{"tag":"absent"}}),Some(value)=>present_json(&cx,value)}}'
 
 
-def runner(exchange, case):
+def runner(exchange, case, asset_name):
     problem = exchange["composition"]["problem"]
     arguments_by_id = {value["id"]: value["value"] for value in case["arguments"]}
     args = ",".join(f"{value['id']}:{typed_slot(value['contract']['type_id'], value['contract'], arguments_by_id[value['id']])}" for value in problem["initial_inputs"] if value["source"]["tag"] == "Argument")
@@ -119,6 +119,7 @@ def runner(exchange, case):
         failure_arms.append(f'composed::Result::Failure{index}(value)=>json!({{"tag":"failure","embedding":{json.dumps(failure["id"])},"value":{slot_output("value", failure["contract"])}}})')
     result_arms = f'composed::Result::Success(composed::Success{{{success_fields}}})=>json!({{"tag":"success","outcome":[{success_json}]}})' + ("," + ",".join(failure_arms) if failure_arms else "")
     return f'''
+const GRAPH_ASSET: &[u8] = include_bytes!("../../{asset_name}");
 use std::sync::Arc;
 use necoherence::semantic_execution as execution;
 use necoherence::semantic_composition as composition;
@@ -165,7 +166,7 @@ fn failure_json(value:&execution::ExecutionFailure)->serde_json::Value{{match va
  execution::ExecutionFailure::Network(failure)=>json!({{"tag":"network","detail":network_failure::json(failure)}}),
  execution::ExecutionFailure::Value(failure)=>json!({{"tag":"value","detail":validation_failure_json(failure)}}),
  failure_value=>json!({{"tag":format!("{{:?}}",failure_value).split(['(',' ']).next().unwrap_or("failure"),"detail":format!("{{:?}}",failure_value)}})}}}}
- fn main(){{let generation=initialize().unwrap();let cx=Context::new(&generation);let observations:Vec<execution::ExecutionObservation>=vec![{observations}];let mut index=0usize;let mut progress=vec![];let prepared=match composed::prepare(&generation){{Ok(prepared)=>prepared,Err(composed::PrepareFailure::Preparation(failure))=>{{writeln!(std::io::stdout(),"{{}}",json!({{"case":{json.dumps(case['case'])},"progress":progress,"failure":{{"tag":"preparation","detail":composition_input_failure_json(&failure)}}}})).unwrap();return}},Err(composed::PrepareFailure::CompositionAbsent)=>panic!("composition is absent")}};let mut current=composed::run(&prepared,Host,composed::Arguments{{{args}}},Default::default());loop{{match current{{Err(failure)=>{{writeln!(std::io::stdout(),"{{}}",json!({{"case":{json.dumps(case['case'])},"progress":progress,"failure":failure_json(&failure.cause)}})).unwrap();break}},Ok(composed::RunProgress::Pending(execution,instruction))=>{{progress.push(json!({{"tag":"pending","instruction":match instruction{{execution::NetworkInstruction::Send=>"send",execution::NetworkInstruction::Observe=>"observe"}}}}));current=composed::resume(execution,observations[index].clone());index+=1}},Ok(composed::RunProgress::Completed(result,_))=>{{progress.push(json!({{"tag":"completed"}}));let result=match result{{{result_arms}}};writeln!(std::io::stdout(),"{{}}",json!({{"case":{json.dumps(case['case'])},"progress":progress,"result":result}})).unwrap();break}}}}}}}}
+ fn main(){{let generation=initialize_from_bytes(GRAPH_ASSET).unwrap();let cx=initialize(&generation).unwrap();let observations:Vec<execution::ExecutionObservation>=vec![{observations}];let mut index=0usize;let mut progress=vec![];let prepared=match composed::prepare(&generation){{Ok(prepared)=>prepared,Err(composed::PrepareFailure::Preparation(failure))=>{{writeln!(std::io::stdout(),"{{}}",json!({{"case":{json.dumps(case['case'])},"progress":progress,"failure":{{"tag":"preparation","detail":composition_input_failure_json(&failure)}}}})).unwrap();return}},Err(composed::PrepareFailure::CompositionAbsent)=>panic!("composition is absent"),Err(composed::PrepareFailure::BasisMismatch(_))=>panic!("basis mismatch")}};let mut current=composed::run(&prepared,Host,composed::Arguments{{{args}}},Default::default());loop{{match current{{Err(failure)=>{{writeln!(std::io::stdout(),"{{}}",json!({{"case":{json.dumps(case['case'])},"progress":progress,"failure":failure_json(&failure.cause)}})).unwrap();break}},Ok(composed::RunProgress::Pending(execution,instruction))=>{{progress.push(json!({{"tag":"pending","instruction":match instruction{{execution::NetworkInstruction::Send=>"send",execution::NetworkInstruction::Observe=>"observe"}}}}));current=composed::resume(execution,observations[index].clone());index+=1}},Ok(composed::RunProgress::Completed(result,_))=>{{progress.push(json!({{"tag":"completed"}}));let result=match result{{{result_arms}}};writeln!(std::io::stdout(),"{{}}",json!({{"case":{json.dumps(case['case'])},"progress":progress,"result":result}})).unwrap();break}}}}}}}}
 '''
 
 
@@ -179,11 +180,15 @@ bins = []
 for number, case in enumerate(document["cases"]):
     try:
         exchange = json.loads(case["exchange"])
-        source = rendered.get(case["exchange"])
-        if source is None:
-            source = command([CARGO, "run", "--locked", "--quiet", "--manifest-path", str(MANIFEST), "--bin", "render"], input=case["exchange"])
-            rendered[case["exchange"]] = source
-        (scratch / "src/bin" / f"case-{number}.rs").write_text(source + runner(exchange, case))
+        cached = rendered.get(case["exchange"])
+        if cached is None:
+            asset_name = f"case-{number}.graph.json.gz"
+            asset_path = scratch / asset_name
+            source = command([CARGO, "run", "--locked", "--quiet", "--manifest-path", str(MANIFEST), "--bin", "render", "--", str(asset_path)], input=case["exchange"])
+            cached = (source, asset_name)
+            rendered[case["exchange"]] = cached
+        source, asset_name = cached
+        (scratch / "src/bin" / f"case-{number}.rs").write_text(source + runner(exchange, case, asset_name))
         bins.append((number, case))
     except Exception as failure:
         rows.append({"case": case["case"], "progress": [], "driverFailure": f"{failure.__class__.__name__}: {failure}"})

@@ -172,3 +172,63 @@ pub fn equal_primitive_and_product_require_same_defined_type_test() {
     },
   )
 }
+
+@external(erlang, "zlib", "gzip")
+fn test_gzip(data: BitArray) -> BitArray
+
+pub fn compressed_graph_vectors_and_failures_test() {
+  let payload = <<"hello compressed gleam rfc1951/1952!":utf8>>
+  let gz = test_gzip(payload)
+  let assert Ok(decoded) =
+    signatures.gunzip_single_member(
+      gz,
+      signatures.default_max_decompressed_bytes,
+    )
+  let assert True = decoded == payload
+  let assert Ok(_) = signatures.gunzip_single_member(gz, 36)
+  let assert Error(signatures.SizeLimitExceeded(35, 36)) =
+    signatures.gunzip_single_member(gz, 35)
+
+  let assert Error(signatures.Decompression(_)) =
+    signatures.gunzip_single_member(<<gz:bits, 0>>, 1024)
+  let assert Error(signatures.Decompression(_)) =
+    signatures.gunzip_single_member(<<gz:bits, gz:bits>>, 1024)
+  let assert Error(signatures.Decompression(_)) =
+    signatures.gunzip_single_member(
+      <<0x1f, 0x8b, 7, 0, 0, 0, 0, 0, 0, 255, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0>>,
+      1024,
+    )
+  let assert Error(signatures.Decompression(_)) =
+    signatures.gunzip_single_member(
+      <<0x1f, 0x8b, 8, 0x20, 0, 0, 0, 0, 0, 255, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0>>,
+      1024,
+    )
+  let assert Error(signatures.Decompression(_)) =
+    signatures.gunzip_single_member(
+      <<0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255, 7, 0, 0, 0, 0, 0, 0, 0, 0>>,
+      1024,
+    )
+
+  let bad_utf8_gz = test_gzip(<<0xff, 0xfe, 0xfd>>)
+  let bad_utf8_sha = signatures.compressed_graph_sha256(bad_utf8_gz)
+  let assert Error(signatures.AssetDigestMismatch(_, _)) =
+    signatures.admit_compressed_generation(
+      expected_basis(),
+      "0000000000000000000000000000000000000000000000000000000000000000",
+      bad_utf8_gz,
+    )
+  let assert Error(signatures.InvalidUtf8(_)) =
+    signatures.admit_compressed_generation(
+      expected_basis(),
+      bad_utf8_sha,
+      bad_utf8_gz,
+    )
+  let bad_json_gz = test_gzip(<<"{bad-json":utf8>>)
+  let bad_json_sha = signatures.compressed_graph_sha256(bad_json_gz)
+  let assert Error(signatures.Admission(_)) =
+    signatures.admit_compressed_generation(
+      expected_basis(),
+      bad_json_sha,
+      bad_json_gz,
+    )
+}

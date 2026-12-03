@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import bisect
 import heapq
-import json
 import re
 import sys
 from collections import deque
@@ -519,38 +518,67 @@ def _json_hex4(text, index):
     return None if matched is None else int(matched.group(), 16)
 
 
-def _admit_json_text(text):
-    index, in_string, end = 0, False, len(text)
-    while index < end:
+_JSON_WS = re.compile(r"[ \t\n\r]*")
+_JSON_STRING_CHUNK = re.compile(r'[^"\\\x00-\x1f\ud800-\udfff]*')
+_JSON_ESCAPES = {
+    '"': '"',
+    "\\": "\\",
+    "/": "/",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+}
+
+
+def _skip_json_ws(text: str, index: int) -> int:
+    matched = _JSON_WS.match(text, index)
+    return index if matched is None else matched.end()
+
+
+def _decode_json_string(text: str, index: int) -> tuple[str, int]:
+    end = len(text)
+    parts: list[str] = []
+    while True:
+        chunk = _JSON_STRING_CHUNK.match(text, index)
+        if chunk is not None and chunk.end() > index:
+            parts.append(text[index : chunk.end()])
+            index = chunk.end()
+        if index >= end:
+            raise JsonFailure("unterminated string")
         char = text[index]
-        if not in_string:
-            if char == '"':
-                in_string = True
-            elif char in "eE":
-                matched = _JSON_EXPONENT.match(text, index + 1)
-                if matched is not None and json_exponent_reaches_limit(matched.group(1)):
-                    raise JsonFailure("exponent too large")
-            index += 1
-        elif char == '"':
-            in_string = False
-            index += 1
-        elif char == "\\" and text[index + 1:index + 2] == "u":
-            code = _json_hex4(text, index + 2)
-            if code is None:
+        if char == '"':
+            return "".join(parts), index + 1
+        if char == "\\":
+            if index + 1 >= end:
+                raise JsonFailure("unterminated escape")
+            escaped = text[index + 1]
+            replacement = _JSON_ESCAPES.get(escaped)
+            if replacement is not None:
+                parts.append(replacement)
                 index += 2
-            elif 0xDC00 <= code <= 0xDFFF:
-                raise JsonFailure("unpaired Unicode surrogate")
-            elif 0xD800 <= code <= 0xDBFF:
-                low = _json_hex4(text, index + 8) if text[index + 6:index + 8] == "\\u" else None
-                if low is None or not 0xDC00 <= low <= 0xDFFF:
+            elif escaped == "u":
+                code = _json_hex4(text, index + 2)
+                if code is None:
+                    raise JsonFailure("invalid unicode escape")
+                if 0xDC00 <= code <= 0xDFFF:
                     raise JsonFailure("unpaired Unicode surrogate")
-                index += 12
+                if 0xD800 <= code <= 0xDBFF:
+                    low = _json_hex4(text, index + 8) if text[index + 6 : index + 8] == "\\u" else None
+                    if low is None or not 0xDC00 <= low <= 0xDFFF:
+                        raise JsonFailure("unpaired Unicode surrogate")
+                    parts.append(chr(0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)))
+                    index += 12
+                else:
+                    parts.append(chr(code))
+                    index += 6
             else:
-                index += 6
-        elif char == "\\":
-            index += 2 if index + 1 < end else 1
+                raise JsonFailure(f"invalid escape: \\{escaped}")
+        elif 0xD800 <= ord(char) <= 0xDFFF:
+            raise JsonFailure("unpaired Unicode surrogate")
         else:
-            index += 1
+            raise JsonFailure("unescaped control character")
 
 
 _JSON_NUMBER_FIELDS = re.compile(r"(-?)(0|[1-9][0-9]*)(?:\.([0-9]+))?(?:[eE]([+-]?)([0-9]+))?")
@@ -612,21 +640,115 @@ def json_output_number(literal):
 
 
 def decode_wire_json(text: str):
-    def pairs(rows):
-        result = {}
-        for key, value in rows:
-            if key in result:
-                raise JsonFailure(f"duplicate object key: {key}")
-            result[key] = value
-        return result
-    _admit_json_text(text)
-    try:
-        return json.loads(text, object_pairs_hook=pairs, parse_int=integer_from_digits, parse_float=DecimalLiteral,
-                          parse_constant=lambda text: (_ for _ in ()).throw(ValueError(text)))
-    except JsonFailure:
-        raise
-    except (ValueError, json.JSONDecodeError) as error:
-        raise JsonFailure(str(error)) from None
+    if not isinstance(text, str):
+        raise JsonFailure("JSON text required")
+    end = len(text)
+    index = 0
+    stack: list[list[object] | tuple[dict[str, object], str]] = []
+    while True:
+        index = _skip_json_ws(text, index)
+        if index >= end:
+            raise JsonFailure("unexpected end of JSON")
+        char = text[index]
+        value: object
+        if char == "[":
+            index = _skip_json_ws(text, index + 1)
+            if index < end and text[index] == "]":
+                index += 1
+                value = []
+            else:
+                stack.append([])
+                continue
+        elif char == "{":
+            index = _skip_json_ws(text, index + 1)
+            if index < end and text[index] == "}":
+                index += 1
+                value = {}
+            else:
+                if index >= end or text[index] != '"':
+                    raise JsonFailure("expected object key")
+                key, index = _decode_json_string(text, index + 1)
+                index = _skip_json_ws(text, index)
+                if index >= end or text[index] != ":":
+                    raise JsonFailure("expected ':'")
+                index += 1
+                stack.append(({}, key))
+                continue
+        elif char == '"':
+            value, index = _decode_json_string(text, index + 1)
+        elif char == "t" and text.startswith("true", index):
+            value = True
+            index += 4
+        elif char == "f" and text.startswith("false", index):
+            value = False
+            index += 5
+        elif char == "n" and text.startswith("null", index):
+            value = None
+            index += 4
+        elif char == "-" or "0" <= char <= "9":
+            matched = _JSON_NUMBER_FIELDS.match(text, index)
+            if matched is None:
+                raise JsonFailure("invalid number")
+            spelling = matched.group(0)
+            fraction = matched.group(3)
+            exp_digits = matched.group(5)
+            if exp_digits is not None and json_exponent_reaches_limit(exp_digits):
+                raise JsonFailure("exponent too large")
+            index = matched.end()
+            if fraction is not None or exp_digits is not None:
+                value = DecimalLiteral(spelling)
+            else:
+                value = integer_from_digits(spelling)
+        else:
+            raise JsonFailure(f"unexpected character: {char!r}")
+
+        while True:
+            if not stack:
+                index = _skip_json_ws(text, index)
+                if index != end:
+                    raise JsonFailure("unexpected trailing token")
+                return value
+            frame = stack[-1]
+            if isinstance(frame, list):
+                frame.append(value)
+                index = _skip_json_ws(text, index)
+                if index >= end:
+                    raise JsonFailure("unterminated array")
+                delim = text[index]
+                if delim == ",":
+                    index += 1
+                    break
+                if delim == "]":
+                    index += 1
+                    stack.pop()
+                    value = frame
+                    continue
+                raise JsonFailure("expected ',' or ']'")
+            container, pending_key = frame
+            if pending_key in container:
+                raise JsonFailure(f"duplicate object key: {pending_key}")
+            container[pending_key] = value
+            index = _skip_json_ws(text, index)
+            if index >= end:
+                raise JsonFailure("unterminated object")
+            delim = text[index]
+            if delim == ",":
+                index = _skip_json_ws(text, index + 1)
+                if index >= end or text[index] != '"':
+                    raise JsonFailure("expected object key")
+                next_key, index = _decode_json_string(text, index + 1)
+                index = _skip_json_ws(text, index)
+                if index >= end or text[index] != ":":
+                    raise JsonFailure("expected ':'")
+                index += 1
+                stack[-1] = (container, next_key)
+                break
+            if delim == "}":
+                index += 1
+                stack.pop()
+                value = container
+                continue
+            raise JsonFailure("expected ',' or '}'")
 
 
 def encode_wire_json(value):

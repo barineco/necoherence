@@ -20,7 +20,7 @@ Rust の crate は、`Cargo.toml` の `[dependencies]` に指定します。Rust
 
 ```toml
 [dependencies]
-necoherence-composition-solver = "0.3.0"
+necoherence-composition-solver = "0.4.0"
 ```
 
 ## 入力

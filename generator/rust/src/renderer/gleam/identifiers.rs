@@ -216,12 +216,4 @@ impl Names {
         }
         Ok(name.as_str())
     }
-
-    pub(super) fn name(&self, reference: &Value) -> Result<&str> {
-        self.entries
-            .iter()
-            .find(|(candidate, _)| candidate == reference)
-            .map(|(_, name)| name.as_str())
-            .ok_or_else(|| super::wire::invalid("generated type reference"))
-    }
 }

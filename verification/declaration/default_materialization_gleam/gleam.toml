@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 name = "default_materialization_compare"
-version = "0.3.0"
+version = "0.4.0"
 gleam = ">= 1.17.0 and < 2.0.0"
 description = "Default materialization observation of necoherence through its MIT package"
 licences = ["AGPL-3.0-only"]

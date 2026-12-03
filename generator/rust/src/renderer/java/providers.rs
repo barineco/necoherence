@@ -3,7 +3,7 @@
 
 use super::emitter::Emitter;
 use super::text::{
-    collection, field, field_identifier, line, list, prefix, quote, tag, text, wire_text, Result,
+    collection, field, field_identifier, line, list, prefix, quote, tag, text, Result,
 };
 use serde_json::Value;
 
@@ -22,7 +22,7 @@ impl Emitter {
         line(
             &mut self.out,
             &format!(
-                "  public sealed interface {name}Outcome permits {} {{ String outcomeId(); void validate() throws ValueRejection; }}",
+                "  public sealed interface {name}Outcome permits {} {{ String outcomeId(); void validate(Runtime _rt) throws ValueRejection; }}",
                 variants.join(",")
             ),
         );
@@ -99,20 +99,24 @@ impl Emitter {
         line(&mut self.out, "  @FunctionalInterface public interface Decoder<T> { T decode(String wire) throws ValueRejection; }");
         line(&mut self.out, "  @FunctionalInterface public interface Encoder<T> { String encode(T value) throws ValueRejection; }");
         line(&mut self.out, "  public record Codec<T>(Decoder<T> decoder,Decoder<T> defaultDecoder,Encoder<T> encoder) { public T decodeWithDefaults(String wire) throws ValueRejection { return defaultDecoder.decode(wire); } }");
-        let rt = self.runtime_name.clone();
         let mut type_entries = Vec::new();
         let mut codec_entries = Vec::new();
         for ty in self.types.clone() {
+            if !self.is_public(ty) {
+                continue;
+            }
             let definition_name = self.definition_name(ty)?;
             let storage = self.storage(ty)?;
             let type_ref = self.type_ref(ty);
+            let read = self.read_expr(ty, "checked", "checked.value()")?;
+            let write = self.write_expr(ty, "item")?;
             type_entries.push(format!(
                 "value.put({},{});",
                 quote(&definition_name),
                 quote(&storage)
             ));
             codec_entries.push(format!(
-                "value.put({},new Codec<{storage}>(wire->{{necoherence.semantic.Checked checked={rt}.CONTEXT.decodeChecked({type_ref},wire);return {rt}.read{ty}(checked,checked.value());}},wire->{{necoherence.semantic.Checked checked={rt}.CONTEXT.decodeCheckedWithDefaults({type_ref},wire);return {rt}.read{ty}(checked,checked.value());}},item->{{WireValue wire={rt}.write{ty}(item);{rt}.CONTEXT.validate({type_ref},wire);return SemanticValues.encodeWire(wire);}}));",
+                "value.put({},new Codec<{storage}>(wire->{{necoherence.semantic.Checked checked=_rt.context.decodeChecked({type_ref},wire);return {read};}},wire->{{necoherence.semantic.Checked checked=_rt.context.decodeCheckedWithDefaults({type_ref},wire);return {read};}},item->{{WireValue wire={write};_rt.context.validate({type_ref},wire);return SemanticValues.encodeWire(wire);}}));",
                 quote(&definition_name)
             ));
         }
@@ -128,40 +132,11 @@ impl Emitter {
             &mut self.out,
             &format!("  public static final Map<String,String> TYPE_NAMES={type_names};"),
         );
-        let codecs = collection(
-            &mut self.out,
-            &mut self.initializer_id,
-            "Map<String,Codec<?>>",
-            "new HashMap<>()",
-            "Map.copyOf(value)",
-            &codec_entries,
-        );
-        line(
-            &mut self.out,
-            &format!("  public static final Map<String,Codec<?>> CODECS={codecs};"),
-        );
-        line(&mut self.out, &format!("  public static final List<WireValue> ANNOTATIONS=List.copyOf({rt}.LIBRARY.annotations());"));
-        line(&mut self.out, "  public static List<WireValue> annotations(WireValue target) { return ANNOTATIONS.stream().filter(value->SemanticValues.f(value,\"target\").equals(target)).toList(); }");
-        let mut declaration_entries = Vec::new();
-        for definition in self.definitions.clone() {
-            declaration_entries.push(format!(
-                "value.put({},TypeSignatures.parseWire({}));",
-                quote(text(&definition, "id")?),
-                quote(&wire_text(&definition))
-            ));
+        self.runtime_line("  private static Map<String,Codec<?>> buildCodecs(Runtime _rt) { Map<String,Codec<?>> value=new HashMap<>();");
+        for entry in &codec_entries {
+            self.runtime_line(&format!("    {entry}"));
         }
-        let declarations = collection(
-            &mut self.out,
-            &mut self.initializer_id,
-            "Map<String,WireValue>",
-            "new HashMap<>()",
-            "Map.copyOf(value)",
-            &declaration_entries,
-        );
-        line(
-            &mut self.out,
-            &format!("  public static final Map<String,WireValue> DECLARATIONS={declarations};"),
-        );
+        self.runtime_line("    return Map.copyOf(value); }");
         for definition in self.definitions.clone() {
             let name = prefix(text(&definition, "id")?);
             let shape = field(&definition, "shape")?.clone();
@@ -200,7 +175,7 @@ impl Emitter {
         line(
             &mut self.out,
             &format!(
-                "  public sealed interface {name}Outcome permits {} {{ String outcomeId(); void validate() throws ValueRejection; }}",
+                "  public sealed interface {name}Outcome permits {} {{ String outcomeId(); void validate(Runtime _rt) throws ValueRejection; }}",
                 variants.join(",")
             ),
         );
@@ -240,7 +215,7 @@ impl Emitter {
             line(
                 &mut self.out,
                 &format!(
-                    "  public static SemanticExecution.ProviderResult<{name}Preparation> prepare{name}({name}OperationInput input,{name}Binding binding) {{ try {{ input.validate(); var supplied=binding.prepare(input); if(supplied==null)return new SemanticExecution.ProviderRejected<>(new SemanticExecution.InvalidPlan(\"provider preparation representation\")); if(supplied instanceof SemanticExecution.ProviderRejected<{name}Preparation> rejected)return rejected; var prepared=((SemanticExecution.ProviderSuccess<{name}Preparation>)supplied).value(); if(prepared==null)return new SemanticExecution.ProviderRejected<>(new SemanticExecution.InvalidPlan(\"provider preparation representation\")); if(prepared instanceof {name}Completed completed&&!{permitted}.contains(completed.outcome().outcomeId()))return new SemanticExecution.ProviderRejected<>(new SemanticExecution.InvalidPlan(\"undeclared external completion\")); return new SemanticExecution.ProviderSuccess<>(prepared); }} catch(ValueRejection failure) {{ return new SemanticExecution.ProviderRejected<>(new SemanticExecution.Value(new SemanticValidation.ValueRejected(failure.failure()))); }} }}"
+                    "  public static SemanticExecution.ProviderResult<{name}Preparation> prepare{name}(Runtime _rt,{name}OperationInput input,{name}Binding binding) {{ try {{ input.validate(_rt); var supplied=binding.prepare(input); if(supplied==null)return new SemanticExecution.ProviderRejected<>(new SemanticExecution.InvalidPlan(\"provider preparation representation\")); if(supplied instanceof SemanticExecution.ProviderRejected<{name}Preparation> rejected)return rejected; var prepared=((SemanticExecution.ProviderSuccess<{name}Preparation>)supplied).value(); if(prepared==null)return new SemanticExecution.ProviderRejected<>(new SemanticExecution.InvalidPlan(\"provider preparation representation\")); if(prepared instanceof {name}Completed completed&&!{permitted}.contains(completed.outcome().outcomeId()))return new SemanticExecution.ProviderRejected<>(new SemanticExecution.InvalidPlan(\"undeclared external completion\")); return new SemanticExecution.ProviderSuccess<>(prepared); }} catch(ValueRejection failure) {{ return new SemanticExecution.ProviderRejected<>(new SemanticExecution.Value(new SemanticValidation.ValueRejected(failure.failure()))); }} }}"
                 ),
             );
         }
@@ -251,7 +226,7 @@ impl Emitter {
         let name = self.function(index)?;
         let inputs = list(signature, "inputs")?.to_vec();
         let mut arguments = Vec::new();
-        self.runtime_line(&format!("  private static SemanticExecution.ProviderResult<{name}Input> arguments{name}(List<SemanticExecution.PortValue> ports) {{ try {{"));
+        self.runtime_line(&format!("  private static SemanticExecution.ProviderResult<{name}Input> arguments{name}(Runtime _rt,List<SemanticExecution.PortValue> ports) {{ try {{"));
         for (position, input) in inputs.iter().enumerate() {
             let local = format!("port{position}");
             self.runtime_line(&format!(
@@ -261,14 +236,15 @@ impl Emitter {
             let contract = self.library_contract(field(input, "contract")?)?;
             let port = self.port(contract);
             arguments.push(format!(
-                "readPort{port}(necoherence.semantic.WireJson.toWireSlot({local}.value()))"
+                "readPort{port}(_rt,necoherence.semantic.WireJson.toWireSlot({local}.value()))"
             ));
         }
+        let comma = if arguments.is_empty() { "" } else { "," };
         self.runtime_line(&format!(
-            "    return new SemanticExecution.ProviderSuccess<>({name}Input.of({})); }} catch(ValueRejection failure) {{ return new SemanticExecution.ProviderRejected<>(new SemanticExecution.Value(new SemanticValidation.ValueRejected(failure.failure()))); }} }}",
+            "    return new SemanticExecution.ProviderSuccess<>({name}Input.of(_rt{comma}{})); }} catch(ValueRejection failure) {{ return new SemanticExecution.ProviderRejected<>(new SemanticExecution.Value(new SemanticValidation.ValueRejected(failure.failure()))); }} }}",
             arguments.join(",")
         ));
-        self.runtime_line(&format!("  private static SemanticExecution.ProviderResult<SemanticExecution.CallResult> result{name}(SemanticExecution.ProviderResult<{name}Outcome> supplied) {{ if(supplied==null) return new SemanticExecution.ProviderRejected<>(new SemanticExecution.InvalidPlan(\"provider result representation\")); if(supplied instanceof SemanticExecution.ProviderRejected<{name}Outcome> rejected) return new SemanticExecution.ProviderRejected<>(rejected.failure()); {name}Outcome outcome=((SemanticExecution.ProviderSuccess<{name}Outcome>)supplied).value(); if(outcome==null) return new SemanticExecution.ProviderRejected<>(new SemanticExecution.InvalidPlan(\"provider result representation\")); try {{"));
+        self.runtime_line(&format!("  private static SemanticExecution.ProviderResult<SemanticExecution.CallResult> result{name}(Runtime _rt,SemanticExecution.ProviderResult<{name}Outcome> supplied) {{ if(supplied==null) return new SemanticExecution.ProviderRejected<>(new SemanticExecution.InvalidPlan(\"provider result representation\")); if(supplied instanceof SemanticExecution.ProviderRejected<{name}Outcome> rejected) return new SemanticExecution.ProviderRejected<>(rejected.failure()); {name}Outcome outcome=((SemanticExecution.ProviderSuccess<{name}Outcome>)supplied).value(); if(outcome==null) return new SemanticExecution.ProviderRejected<>(new SemanticExecution.InvalidPlan(\"provider result representation\")); try {{"));
         for outcome in list(signature, "outcomes")? {
             let variant = Self::outcome_name(&name, outcome)?;
             let mut outputs = Vec::new();
@@ -276,7 +252,7 @@ impl Emitter {
                 let contract = self.library_contract(field(output, "contract")?)?;
                 let port = self.port(contract);
                 outputs.push(format!(
-                    "new SemanticExecution.PortValue(new SemanticComposition.PortId({}),necoherence.semantic.WireJson.fromWireSlot(wirePort{port}(value.{}())))",
+                    "new SemanticExecution.PortValue(new SemanticComposition.PortId({}),necoherence.semantic.WireJson.fromWireSlot(wirePort{port}(_rt,value.{}())))",
                     quote(text(output, "id")?),
                     field_identifier(text(output, "id")?)
                 ));
@@ -299,7 +275,7 @@ impl Emitter {
             let reference = format!("{prepared}.input().signatures().get({index}).reference()");
             if tag(field(signature, "effect")?)? != "HttpRequestResponse" {
                 values.push(format!(
-                    "new SemanticExecution.Provider({reference},new SemanticExecution.PureProvider(ports->{{var converted=arguments{name}(ports);if(converted instanceof SemanticExecution.ProviderRejected<{name}Input> rejected)return new SemanticExecution.ProviderRejected<>(rejected.failure());return result{name}(providers.{field_name}().call(((SemanticExecution.ProviderSuccess<{name}Input>)converted).value()));}}))"
+                    "new SemanticExecution.Provider({reference},new SemanticExecution.PureProvider(ports->{{var converted=arguments{name}(_rt,ports);if(converted instanceof SemanticExecution.ProviderRejected<{name}Input> rejected)return new SemanticExecution.ProviderRejected<>(rejected.failure());return result{name}(_rt,providers.{field_name}().call(((SemanticExecution.ProviderSuccess<{name}Input>)converted).value()));}}))"
                 ));
             } else {
                 let mut permitted = Vec::new();
@@ -312,7 +288,7 @@ impl Emitter {
                 }
                 let permitted = format!("Set.of({})", permitted.join(","));
                 values.push(format!(
-                    "new SemanticExecution.Provider({reference},new SemanticExecution.PreparedHttpProvider(new SemanticExecution.PreparedNetworkOwner(ports->{{var converted=arguments{name}(ports);if(converted instanceof SemanticExecution.ProviderRejected<{name}Input> rejected)return new SemanticExecution.ProviderRejected<>(rejected.failure());var supplied=providers.{field_name}().prepare().prepare(((SemanticExecution.ProviderSuccess<{name}Input>)converted).value());if(supplied==null)return new SemanticExecution.ProviderRejected<>(new SemanticExecution.InvalidPlan(\"provider preparation representation\"));if(supplied instanceof SemanticExecution.ProviderRejected<{name}Preparation> rejected)return new SemanticExecution.ProviderRejected<>(rejected.failure());var prepared=((SemanticExecution.ProviderSuccess<{name}Preparation>)supplied).value();if(prepared==null)return new SemanticExecution.ProviderRejected<>(new SemanticExecution.InvalidPlan(\"provider preparation representation\"));if(prepared instanceof {name}Ready ready)return new SemanticExecution.ProviderSuccess<>(new SemanticExecution.Ready(ready.input()));var completed=({name}Completed)prepared;if(!{permitted}.contains(completed.outcome().outcomeId()))return new SemanticExecution.ProviderRejected<>(new SemanticExecution.InvalidPlan(\"undeclared external completion\"));var result=result{name}(new SemanticExecution.ProviderSuccess<>(completed.outcome()));if(result instanceof SemanticExecution.ProviderRejected<SemanticExecution.CallResult> rejected)return new SemanticExecution.ProviderRejected<>(rejected.failure());return new SemanticExecution.ProviderSuccess<>(new SemanticExecution.CompletedCall(((SemanticExecution.ProviderSuccess<SemanticExecution.CallResult>)result).value()));}},response->result{name}(providers.{field_name}().decoder().decode(response)))))"
+                    "new SemanticExecution.Provider({reference},new SemanticExecution.PreparedHttpProvider(new SemanticExecution.PreparedNetworkOwner(ports->{{var converted=arguments{name}(_rt,ports);if(converted instanceof SemanticExecution.ProviderRejected<{name}Input> rejected)return new SemanticExecution.ProviderRejected<>(rejected.failure());var supplied=providers.{field_name}().prepare().prepare(((SemanticExecution.ProviderSuccess<{name}Input>)converted).value());if(supplied==null)return new SemanticExecution.ProviderRejected<>(new SemanticExecution.InvalidPlan(\"provider preparation representation\"));if(supplied instanceof SemanticExecution.ProviderRejected<{name}Preparation> rejected)return new SemanticExecution.ProviderRejected<>(rejected.failure());var prepared=((SemanticExecution.ProviderSuccess<{name}Preparation>)supplied).value();if(prepared==null)return new SemanticExecution.ProviderRejected<>(new SemanticExecution.InvalidPlan(\"provider preparation representation\"));if(prepared instanceof {name}Ready ready)return new SemanticExecution.ProviderSuccess<>(new SemanticExecution.Ready(ready.input()));var completed=({name}Completed)prepared;if(!{permitted}.contains(completed.outcome().outcomeId()))return new SemanticExecution.ProviderRejected<>(new SemanticExecution.InvalidPlan(\"undeclared external completion\"));var result=result{name}(_rt,new SemanticExecution.ProviderSuccess<>(completed.outcome()));if(result instanceof SemanticExecution.ProviderRejected<SemanticExecution.CallResult> rejected)return new SemanticExecution.ProviderRejected<>(rejected.failure());return new SemanticExecution.ProviderSuccess<>(new SemanticExecution.CompletedCall(((SemanticExecution.ProviderSuccess<SemanticExecution.CallResult>)result).value()));}},response->result{name}(_rt,providers.{field_name}().decoder().decode(response)))))"
                 ));
             }
         }

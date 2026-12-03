@@ -7,47 +7,708 @@ use super::identifiers::{
 };
 use super::wire::{field, flag, invalid, list, scalar_text, tag, text, Result};
 use crate::renderer::RenderFailure;
+use crate::skeleton::{PublicSurface, SkeletonId, SkeletonShape, SkeletonTable};
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+
+#[derive(Default)]
+pub(super) struct GleamSkeletons {
+    emitted_products: HashSet<usize>,
+    emitted_unions: HashSet<usize>,
+    pub(super) lines: Vec<String>,
+}
+
+impl GleamSkeletons {
+    fn ensure_product(&mut self, skel_id: usize, arity: usize) {
+        if !self.emitted_products.insert(skel_id) {
+            return;
+        }
+        if arity == 0 {
+            self.lines.push(format!(
+                "fn skel_pack_product_{skel_id}(extras: List(#(String, kdl.JsonValue)), order: List(String)) -> Result(kdl.JsonValue, ValueFailure) {{ skel_pack_product([extras], order) }}"
+            ));
+            self.lines.push(format!(
+                "fn skel_unpack_product_{skel_id}(reference: types.TypeRef, value: kdl.JsonValue, build: fn(List(#(String, kdl.JsonValue)), List(String)) -> r) -> Result(r, ValueFailure) {{ case value {{ kdl.JsonValueObj(members) -> Ok(build(members, list.map(members, fn(member) {{ member.0 }}))) _ -> representation(reference) }} }}"
+            ));
+            return;
+        }
+        let mut pack_params = Vec::with_capacity(arity * 3 + 2);
+        let mut pack_body = Vec::with_capacity(arity + 1);
+        let mut member_exprs = Vec::with_capacity(arity + 1);
+        let mut unpack_params = Vec::with_capacity(arity * 2 + 3);
+        let mut unpack_body = Vec::with_capacity(arity + 2);
+        let mut key_names = Vec::with_capacity(arity);
+        let mut build_arg_types = Vec::with_capacity(arity + 2);
+        let mut build_args = Vec::with_capacity(arity + 2);
+        unpack_params.push("reference: types.TypeRef".to_owned());
+        unpack_params.push("value: kdl.JsonValue".to_owned());
+        for i in 0..arity {
+            pack_params.push(format!("k{i}: String"));
+            pack_params.push(format!("s{i}: types.SlotValue(a{i})"));
+            pack_params.push(format!(
+                "p{i}: fn(a{i}) -> Result(kdl.JsonValue, ValueFailure)"
+            ));
+            pack_body.push(format!(
+                "  use m{i} <- result.try(runtime.map_slot(s{i}, p{i}))"
+            ));
+            member_exprs.push(format!("runtime.slot_members(k{i}, m{i})"));
+            unpack_params.push(format!("k{i}: String"));
+            unpack_params.push(format!(
+                "u{i}: fn(kdl.JsonValue) -> Result(a{i}, ValueFailure)"
+            ));
+            unpack_body.push(format!(
+                "      use m{i} <- result.try(runtime.map_slot(runtime.member_slot(members, k{i}), u{i}))"
+            ));
+            key_names.push(format!("k{i}"));
+            build_arg_types.push(format!("types.SlotValue(a{i})"));
+            build_args.push(format!("m{i}"));
+        }
+        pack_params.push("extras: List(#(String, kdl.JsonValue))".to_owned());
+        pack_params.push("order: List(String)".to_owned());
+        member_exprs.push("extras".to_owned());
+        pack_body.push(format!(
+            "  skel_pack_product([{}], order)",
+            member_exprs.join(", ")
+        ));
+        self.lines.push(format!(
+            "fn skel_pack_product_{skel_id}({}) -> Result(kdl.JsonValue, ValueFailure) {{",
+            pack_params.join(", ")
+        ));
+        self.lines.extend(pack_body);
+        self.lines.push("}".to_owned());
+
+        build_arg_types.push("List(#(String, kdl.JsonValue))".to_owned());
+        build_arg_types.push("List(String)".to_owned());
+        build_args.push("extras".to_owned());
+        build_args.push("list.map(members, fn(member) { member.0 })".to_owned());
+        unpack_params.push(format!("build: fn({}) -> r", build_arg_types.join(", ")));
+        unpack_body.push(format!(
+            "      let extras = list.filter(members, fn(member) {{ !list.contains([{}], member.0) }})",
+            key_names.join(", ")
+        ));
+        unpack_body.push(format!("      Ok(build({}))", build_args.join(", ")));
+        self.lines.push(format!(
+            "fn skel_unpack_product_{skel_id}({}) -> Result(r, ValueFailure) {{",
+            unpack_params.join(", ")
+        ));
+        self.lines.push("  case value {".to_owned());
+        self.lines
+            .push("    kdl.JsonValueObj(members) -> {".to_owned());
+        self.lines.extend(unpack_body);
+        self.lines.push("    }".to_owned());
+        self.lines
+            .push("    _ -> representation(reference)".to_owned());
+        self.lines.push("  }".to_owned());
+        self.lines.push("}".to_owned());
+    }
+
+    fn ensure_union(&mut self, skel_id: usize, internal_flags: &[bool]) {
+        if !self.emitted_unions.insert(skel_id) {
+            return;
+        }
+        let internal_indices: Vec<String> = internal_flags
+            .iter()
+            .enumerate()
+            .filter(|&(_, flag)| *flag)
+            .map(|(idx, _)| idx.to_string())
+            .collect();
+        let pack_body = if internal_indices.is_empty() {
+            "Ok(payload)".to_owned()
+        } else {
+            format!(
+                "case branch_index {{ {} -> runtime.tag_object(graph(context).profile, reference, payload, wire_tag) _ -> Ok(payload) }}",
+                internal_indices.join(" | ")
+            )
+        };
+        let ctx_param = if internal_indices.is_empty() {
+            "_context"
+        } else {
+            "context"
+        };
+        let ref_param = if internal_indices.is_empty() {
+            "_reference"
+        } else {
+            "reference"
+        };
+        let idx_param = if internal_indices.is_empty() {
+            "_branch_index"
+        } else {
+            "branch_index"
+        };
+        let tag_param = if internal_indices.is_empty() {
+            "_wire_tag"
+        } else {
+            "wire_tag"
+        };
+        self.lines.push(format!(
+            "fn skel_pack_union_{skel_id}({ctx_param}: Context, {ref_param}: types.TypeRef, {idx_param}: Int, {tag_param}: String, payload: kdl.JsonValue) -> Result(kdl.JsonValue, ValueFailure) {{ {pack_body} }}"
+        ));
+        self.lines.push(format!(
+            "fn skel_unpack_union_{skel_id}(context: Context, reference: types.TypeRef, value: kdl.JsonValue, selectors: List(#(String, types.BranchSelector)), on_branch: fn(Int) -> Result(r, ValueFailure)) -> Result(r, ValueFailure) {{ case runtime.select_branch(prepared(context), selectors, value) {{ Ok(index) -> on_branch(index) _ -> representation(reference) }} }}"
+        ));
+    }
+}
 
 struct Parts {
     payload: String,
     declarations: Vec<String>,
     functions: Vec<String>,
+    wire_field: &'static str,
+    wire_argument: &'static str,
 }
 
-pub(super) fn render_type(
+fn child_type_expr(
+    ref_value: &Value,
+    names: &Names,
+    node_by_id: &HashMap<&str, &Value>,
+    surface: &PublicSurface,
+) -> Result<String> {
+    let id = text(ref_value, "definition_name")?;
+    if surface.is_public(id) {
+        return Ok(names.by_id(id)?.to_owned());
+    }
+    let resolved = surface.resolve_alias(id);
+    if surface.is_public(resolved) {
+        return Ok(names.by_id(resolved)?.to_owned());
+    }
+    let node = node_by_id
+        .get(resolved)
+        .copied()
+        .ok_or_else(|| RenderFailure::UndefinedType(resolved.to_owned()))?;
+    let shape = field(node, "shape")?;
+    Ok(match tag(shape)? {
+        "Boolean" => "Bool".to_owned(),
+        "Integer" => "Int".to_owned(),
+        "Decimal" | "String" => "String".to_owned(),
+        "Bytes" | "RawBody" => "PreservedBytes".to_owned(),
+        "Unit" => "Nil".to_owned(),
+        "Unknown" | "Sealed" => "kdl.JsonValue".to_owned(),
+        "Array" => {
+            if surface.is_cyclic_anon(resolved) {
+                format!("{}Payload", names.by_id(resolved)?)
+            } else {
+                let item = field(field(shape, "value")?, "item")?;
+                let inner = child_type_expr(field(item, "type_ref")?, names, node_by_id, surface)?;
+                if flag(item, "nullable")? {
+                    format!("List(Option({inner}))")
+                } else {
+                    format!("List({inner})")
+                }
+            }
+        }
+        "Product" => format!("PreservedProduct({}Payload)", names.by_id(resolved)?),
+        "TaggedUnion" | "Never" => format!("{}Payload", names.by_id(resolved)?),
+        "Opaque" => return Err(RenderFailure::UndefinedType(resolved.to_owned())),
+        _ => "kdl.JsonValue".to_owned(),
+    })
+}
+
+fn integer_pack_expr(profile: &Value, domain: Option<&str>, var: &str) -> Result<String> {
+    let name = match domain {
+        Some(name) => name,
+        None => text(profile, "default_integer_domain")?,
+    };
+    let binding = list(profile, "integer_domains")?
+        .iter()
+        .find(|binding| binding.get("name").and_then(Value::as_str) == Some(name))
+        .ok_or_else(|| invalid("integer encoding"))?;
+    let forms: Vec<&str> = list(binding, "forms")?
+        .iter()
+        .filter_map(|form| form.get("tag").and_then(Value::as_str))
+        .collect();
+    if forms.contains(&"Number") {
+        Ok(format!("Ok(kdl.JsonValueNum({var}))"))
+    } else if forms.contains(&"IntegralDecimal") {
+        Ok(format!("Ok(values.integral_decimal_value({var}))"))
+    } else if forms.contains(&"DecimalString") {
+        Ok(format!("Ok(values.decimal_string_value({var}))"))
+    } else {
+        Err(invalid("integer encoding"))
+    }
+}
+
+fn domain_option(domain: Option<&str>) -> String {
+    match domain {
+        Some(name) => format!("Some({})", quote(name)),
+        None => "None".to_owned(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_child_fn(
+    ref_value: &Value,
+    parent_ref_expr: &str,
+    names: &Names,
+    node_by_id: &HashMap<&str, &Value>,
+    table: &SkeletonTable,
+    skeletons: &mut GleamSkeletons,
+    profile: &Value,
+) -> Result<String> {
+    let surface = &table.surface;
+    let id = text(ref_value, "definition_name")?;
+    if surface.is_public(id) {
+        return Ok(format!(
+            "fn(item) {{ pack_{}(context, item) }}",
+            lower(names.by_id(id)?)
+        ));
+    }
+    let resolved = surface.resolve_alias(id);
+    if surface.is_public(resolved) {
+        return Ok(format!(
+            "fn(item) {{ pack_{}(context, item) }}",
+            lower(names.by_id(resolved)?)
+        ));
+    }
+    let node = node_by_id
+        .get(resolved)
+        .copied()
+        .ok_or_else(|| RenderFailure::UndefinedType(resolved.to_owned()))?;
+    let shape = field(node, "shape")?;
+    let kind = tag(shape)?;
+    let spec = shape.get("value");
+    Ok(match kind {
+        "Boolean" => "fn(item) { Ok(kdl.JsonValueBool(item)) }".to_owned(),
+        "Integer" => {
+            let domain = spec.and_then(|s| s.get("domain")).and_then(Value::as_str);
+            let expr = integer_pack_expr(profile, domain, "item")?;
+            format!("fn(item) {{ {expr} }}")
+        }
+        "Decimal" => "fn(item) { Ok(kdl.JsonValueDec(item)) }".to_owned(),
+        "String" => match spec.and_then(|s| s.get("wrapper")).and_then(Value::as_str) {
+            None => "fn(item) { Ok(kdl.JsonValueStr(item)) }".to_owned(),
+            Some(wrapper) => format!(
+                "fn(item) {{ skel_pack_str_wrap(context, {parent_ref_expr}, {}, item) }}",
+                quote(wrapper)
+            ),
+        },
+        "Bytes" | "RawBody" => format!(
+            "fn(item: PreservedBytes) {{ skel_pack_bytes(context, {parent_ref_expr}, item.value, item.wire) }}"
+        ),
+        "Unit" => "fn(_) { Ok(kdl.JsonValueNull) }".to_owned(),
+        "Unknown" => "fn(item) { Ok(item) }".to_owned(),
+        "Sealed" => format!(
+            "fn(item) {{ skel_pack_sealed(context, {parent_ref_expr}, {}, item) }}",
+            quote(text(field(shape, "fields")?, "tag")?)
+        ),
+        "Array" => {
+            if surface.is_cyclic_anon(resolved) {
+                format!(
+                    "fn(item) {{ anon_knot_pack_{}(context, item) }}",
+                    lower(names.by_id(resolved)?)
+                )
+            } else {
+                let item = field(field(shape, "value")?, "item")?;
+                let nullable = flag(item, "nullable")?;
+                let inner = pack_child_fn(
+                    field(item, "type_ref")?,
+                    parent_ref_expr,
+                    names,
+                    node_by_id,
+                    table,
+                    skeletons,
+                    profile,
+                )?;
+                let helper = if nullable {
+                    "skel_pack_nullable_array"
+                } else {
+                    "skel_pack_array"
+                };
+                format!(
+                    "fn(items) {{ {helper}(context, items, fn(_c, sub) {{ {{ {inner} }}(sub) }}) }}"
+                )
+            }
+        }
+        "Never" => format!(
+            "fn(_item) {{ Error(runtime.Representation({parent_ref_expr}, \"Uninhabited\")) }}"
+        ),
+        "Product" => {
+            if surface.is_shared_or_cyclic_anon(resolved) {
+                format!(
+                    "fn(item) {{ anon_knot_pack_{}(context, item) }}",
+                    lower(names.by_id(resolved)?)
+                )
+            } else {
+                let child_name = names.by_id(resolved)?;
+                let call = product_pack_expr(
+                    resolved,
+                    parent_ref_expr,
+                    field(shape, "value")?,
+                    "item",
+                    names,
+                    node_by_id,
+                    table,
+                    skeletons,
+                    profile,
+                )?;
+                format!("fn(item: PreservedProduct({child_name}Payload)) {{ {call} }}")
+            }
+        }
+        "TaggedUnion" => {
+            if surface.is_shared_or_cyclic_anon(resolved) {
+                format!(
+                    "fn(item) {{ anon_knot_pack_{}(context, item) }}",
+                    lower(names.by_id(resolved)?)
+                )
+            } else {
+                let child_name = names.by_id(resolved)?;
+                let call = union_pack_expr(
+                    resolved,
+                    child_name,
+                    parent_ref_expr,
+                    field(shape, "value")?,
+                    "item",
+                    names,
+                    node_by_id,
+                    table,
+                    skeletons,
+                    profile,
+                )?;
+                format!("fn(item: {child_name}Payload) {{ {call} }}")
+            }
+        }
+        "Opaque" => return Err(RenderFailure::UndefinedType(resolved.to_owned())),
+        _ => return Err(invalid("generated child pack")),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn unpack_child_fn(
+    ref_value: &Value,
+    parent_ref_expr: &str,
+    names: &Names,
+    node_by_id: &HashMap<&str, &Value>,
+    table: &SkeletonTable,
+    skeletons: &mut GleamSkeletons,
+) -> Result<String> {
+    let surface = &table.surface;
+    let id = text(ref_value, "definition_name")?;
+    if surface.is_public(id) {
+        return Ok(format!(
+            "fn(item) {{ unpack_{}(context, item) }}",
+            lower(names.by_id(id)?)
+        ));
+    }
+    let resolved = surface.resolve_alias(id);
+    if surface.is_public(resolved) {
+        return Ok(format!(
+            "fn(item) {{ unpack_{}(context, item) }}",
+            lower(names.by_id(resolved)?)
+        ));
+    }
+    let node = node_by_id
+        .get(resolved)
+        .copied()
+        .ok_or_else(|| RenderFailure::UndefinedType(resolved.to_owned()))?;
+    let shape = field(node, "shape")?;
+    let kind = tag(shape)?;
+    let spec = shape.get("value");
+    Ok(match kind {
+        "Boolean" => format!("fn(item) {{ skel_unpack_bool({parent_ref_expr}, item) }}"),
+        "Integer" => {
+            let domain = spec.and_then(|s| s.get("domain")).and_then(Value::as_str);
+            format!(
+                "fn(item) {{ skel_unpack_int(context, {parent_ref_expr}, {}, item) }}",
+                domain_option(domain)
+            )
+        }
+        "Decimal" => format!("fn(item) {{ skel_unpack_dec({parent_ref_expr}, item) }}"),
+        "String" => match spec.and_then(|s| s.get("wrapper")).and_then(Value::as_str) {
+            None => format!("fn(item) {{ skel_unpack_str({parent_ref_expr}, item) }}"),
+            Some(wrapper) => format!(
+                "fn(item) {{ skel_unpack_str_wrap(context, {parent_ref_expr}, {}, item) }}",
+                quote(wrapper)
+            ),
+        },
+        "Bytes" | "RawBody" => format!(
+            "fn(item) {{ result.map(skel_unpack_bytes(context, {parent_ref_expr}, item), fn(pair) {{ PreservedBytes(pair.0, pair.1) }}) }}"
+        ),
+        "Unit" => format!("fn(item) {{ skel_unpack_unit({parent_ref_expr}, item) }}"),
+        "Unknown" | "Sealed" => "fn(item) { Ok(item) }".to_owned(),
+        "Array" => {
+            if surface.is_cyclic_anon(resolved) {
+                format!(
+                    "fn(item) {{ anon_knot_unpack_{}(context, item) }}",
+                    lower(names.by_id(resolved)?)
+                )
+            } else {
+                let item = field(field(shape, "value")?, "item")?;
+                let nullable = flag(item, "nullable")?;
+                let inner = unpack_child_fn(
+                    field(item, "type_ref")?,
+                    parent_ref_expr,
+                    names,
+                    node_by_id,
+                    table,
+                    skeletons,
+                )?;
+                let helper = if nullable {
+                    "skel_unpack_nullable_array"
+                } else {
+                    "skel_unpack_array"
+                };
+                format!(
+                    "fn(items) {{ {helper}(context, {parent_ref_expr}, items, fn(_c, sub) {{ {{ {inner} }}(sub) }}) }}"
+                )
+            }
+        }
+        "Never" => format!(
+            "fn(_item) {{ Error(runtime.Representation({parent_ref_expr}, \"Uninhabited\")) }}"
+        ),
+        "Product" => {
+            if surface.is_shared_or_cyclic_anon(resolved) {
+                format!(
+                    "fn(item) {{ anon_knot_unpack_{}(context, item) }}",
+                    lower(names.by_id(resolved)?)
+                )
+            } else {
+                let child_name = names.by_id(resolved)?;
+                let call = product_unpack_expr(
+                    resolved,
+                    child_name,
+                    parent_ref_expr,
+                    field(shape, "value")?,
+                    "item",
+                    true,
+                    names,
+                    node_by_id,
+                    table,
+                    skeletons,
+                )?;
+                format!("fn(item) {{ {call} }}")
+            }
+        }
+        "TaggedUnion" => {
+            if surface.is_shared_or_cyclic_anon(resolved) {
+                format!(
+                    "fn(item) {{ anon_knot_unpack_{}(context, item) }}",
+                    lower(names.by_id(resolved)?)
+                )
+            } else {
+                let child_name = names.by_id(resolved)?;
+                let call = union_unpack_expr(
+                    resolved,
+                    child_name,
+                    parent_ref_expr,
+                    field(shape, "value")?,
+                    "item",
+                    true,
+                    names,
+                    node_by_id,
+                    table,
+                    skeletons,
+                )?;
+                format!("fn(item) {{ {call} }}")
+            }
+        }
+        "Opaque" => return Err(RenderFailure::UndefinedType(resolved.to_owned())),
+        _ => return Err(invalid("generated child unpack")),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_anon_composite(
     node: &Value,
     type_name: &str,
     names: &Names,
+    node_by_id: &HashMap<&str, &Value>,
+    table: &SkeletonTable,
+    skeletons: &mut GleamSkeletons,
     profile: &Value,
 ) -> Result<Vec<String>> {
+    let surface = &table.surface;
     let reference = field(node, "reference")?;
+    let id = text(reference, "definition_name")?;
+    let ref_lit = reference_literal(reference)?;
     let shape = field(node, "shape")?;
     let kind = tag(shape)?;
-    let parts = match kind {
-        "Product" => product(type_name, field(shape, "value")?, names)?,
-        "Array" => array(type_name, field(shape, "value")?, names)?,
-        "Alias" => alias(type_name, field(field(shape, "fields")?, "target")?, names)?,
-        "TaggedUnion" => union(type_name, field(shape, "value")?, names)?,
-        "Never" => never(type_name),
-        "Sealed" => sealed(type_name, text(field(shape, "fields")?, "tag")?),
-        "Opaque" => {
-            return Err(RenderFailure::UndefinedType(
-                text(reference, "definition_name")?.to_owned(),
-            ))
-        }
-        _ => scalar(type_name, shape, profile)?,
-    };
     let function_name = lower(type_name);
-    let wire_field = match kind {
-        "Bytes" | "RawBody" => ", wire: Option(String)",
-        "Product" => ", member_order: List(String)",
-        _ => "",
+    let emit_knot = surface.is_shared_or_cyclic_anon(id);
+    let mut lines = vec![String::new()];
+    match kind {
+        "Product" => {
+            let parts = product_parts(
+                id,
+                type_name,
+                &format!("anon_knot_pack_{function_name}"),
+                &format!("anon_knot_unpack_{function_name}"),
+                &ref_lit,
+                field(shape, "value")?,
+                names,
+                node_by_id,
+                table,
+                skeletons,
+                profile,
+                true,
+                emit_knot,
+            )?;
+            lines.extend(parts.declarations);
+            lines.extend(parts.functions);
+        }
+        "TaggedUnion" => {
+            let parts = union_parts(
+                id,
+                type_name,
+                &format!("anon_knot_pack_{function_name}"),
+                &format!("anon_knot_unpack_{function_name}"),
+                &ref_lit,
+                field(shape, "value")?,
+                names,
+                node_by_id,
+                table,
+                skeletons,
+                profile,
+                true,
+                emit_knot,
+            )?;
+            lines.extend(parts.declarations);
+            lines.extend(parts.functions);
+        }
+        "Array" => {
+            let item = field(field(shape, "value")?, "item")?;
+            let nullable = flag(item, "nullable")?;
+            let item_ref = field(item, "type_ref")?;
+            let inner_ty = child_type_expr(item_ref, names, node_by_id, surface)?;
+            let list_ty = if nullable {
+                format!("List(Option({inner_ty}))")
+            } else {
+                format!("List({inner_ty})")
+            };
+            let payload = format!("{type_name}Payload");
+            lines.push(format!(
+                "pub type {payload} {{ {payload}(items: {list_ty}) }}"
+            ));
+            if emit_knot {
+                let pack_fn = pack_child_fn(
+                    item_ref, &ref_lit, names, node_by_id, table, skeletons, profile,
+                )?;
+                let unpack_fn =
+                    unpack_child_fn(item_ref, &ref_lit, names, node_by_id, table, skeletons)?;
+                let pack_helper = if nullable {
+                    "skel_pack_nullable_array"
+                } else {
+                    "skel_pack_array"
+                };
+                let unpack_helper = if nullable {
+                    "skel_unpack_nullable_array"
+                } else {
+                    "skel_unpack_array"
+                };
+                lines.push(format!(
+                    "fn anon_knot_pack_{function_name}(context: Context, value: {payload}) -> Result(kdl.JsonValue, ValueFailure) {{ {pack_helper}(context, value.items, fn(_c, item) {{ {{ {pack_fn} }}(item) }}) }}"
+                ));
+                lines.push(format!(
+                    "fn anon_knot_unpack_{function_name}(context: Context, value: kdl.JsonValue) -> Result({payload}, ValueFailure) {{ result.map({unpack_helper}(context, {ref_lit}, value, fn(_c, item) {{ {{ {unpack_fn} }}(item) }}), {payload}) }}"
+                ));
+            }
+        }
+        "Never" => {
+            let payload = format!("{type_name}Payload");
+            lines.push(format!("pub type {payload} {{}}"));
+        }
+        _ => {}
+    }
+    lines.push(String::new());
+    Ok(lines)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_public_type(
+    node: &Value,
+    type_name: &str,
+    names: &Names,
+    node_by_id: &HashMap<&str, &Value>,
+    table: &SkeletonTable,
+    skeletons: &mut GleamSkeletons,
+    profile: &Value,
+) -> Result<Vec<String>> {
+    let surface = &table.surface;
+    let reference = field(node, "reference")?;
+    let id = text(reference, "definition_name")?;
+    let raw_shape = field(node, "shape")?;
+    let function_name = lower(type_name);
+    let reference_name = ref_name(type_name);
+    let effective_id = surface.resolve_alias(id);
+    let effective_shape = if tag(raw_shape)? == "Alias" {
+        if surface.is_public(effective_id) && effective_id != id {
+            let child = names.by_id(effective_id)?;
+            let child_fn = lower(child);
+            let mut lines = vec![String::new()];
+            lines.extend(common(type_name, &function_name, child, "", "", reference)?);
+            lines.push(format!(
+                "fn pack_{function_name}(context: Context, value: {type_name}) -> Result(kdl.JsonValue, ValueFailure) {{ pack_{child_fn}(context, value.value) }}"
+            ));
+            lines.push(format!(
+                "fn unpack_{function_name}(context: Context, value: kdl.JsonValue) -> Result({type_name}, ValueFailure) {{ result.map(unpack_{child_fn}(context, value), {type_name}) }}"
+            ));
+            lines.push(String::new());
+            return Ok(lines);
+        }
+        let target_node = node_by_id
+            .get(effective_id)
+            .copied()
+            .ok_or_else(|| RenderFailure::UndefinedType(effective_id.to_owned()))?;
+        field(target_node, "shape")?
+    } else {
+        raw_shape
     };
-    let wire_argument = match kind {
-        "Bytes" | "RawBody" => ", None",
-        "Product" => ", []",
-        _ => "",
+    let kind = tag(effective_shape)?;
+    let parts = match kind {
+        "Product" => product_parts(
+            effective_id,
+            type_name,
+            &format!("pack_{function_name}"),
+            &format!("unpack_{function_name}"),
+            &reference_name,
+            field(effective_shape, "value")?,
+            names,
+            node_by_id,
+            table,
+            skeletons,
+            profile,
+            false,
+            true,
+        )?,
+        "Array" => array_parts(
+            type_name,
+            &function_name,
+            &reference_name,
+            field(effective_shape, "value")?,
+            names,
+            node_by_id,
+            table,
+            skeletons,
+            profile,
+        )?,
+        "TaggedUnion" => union_parts(
+            effective_id,
+            type_name,
+            &format!("pack_{function_name}"),
+            &format!("unpack_{function_name}"),
+            &reference_name,
+            field(effective_shape, "value")?,
+            names,
+            node_by_id,
+            table,
+            skeletons,
+            profile,
+            false,
+            true,
+        )?,
+        "Never" => never_parts(type_name, &function_name, &reference_name),
+        "Sealed" => sealed_parts(
+            type_name,
+            &function_name,
+            &reference_name,
+            text(field(effective_shape, "fields")?, "tag")?,
+        ),
+        "Opaque" => return Err(RenderFailure::UndefinedType(id.to_owned())),
+        _ => scalar_parts(
+            type_name,
+            &function_name,
+            &reference_name,
+            effective_shape,
+            profile,
+        )?,
     };
     let mut lines = vec![String::new()];
     lines.extend(parts.declarations);
@@ -55,12 +716,12 @@ pub(super) fn render_type(
         type_name,
         &function_name,
         &parts.payload,
-        wire_field,
-        wire_argument,
+        parts.wire_field,
+        parts.wire_argument,
         reference,
     )?);
     lines.extend(parts.functions);
-    if let Some(literal) = default_literal(shape)? {
+    if let Some(literal) = default_literal(effective_shape)? {
         lines.push(format!(
             "pub fn default_{function_name}(context: Context) -> Result({type_name}, ValueFailure) {{ new_{function_name}(context, {literal}) }}"
         ));
@@ -90,61 +751,23 @@ fn common(
             "pub fn value_{function_name}(value: {type_name}) -> {payload} {{ value.value }}"
         ),
         format!(
-            "pub fn new_{function_name}(context: Context, value: {payload}) -> Result({type_name}, ValueFailure) {{"
-        ),
-        format!("  let wrapped = {type_name}(value{wire_argument})"),
-        format!("  use raw <- result.try(pack_{function_name}(context, wrapped))"),
-        format!(
-            "  use _ <- result.try(runtime.validate_value(prepared(context), {reference_name}, raw))"
-        ),
-        "  Ok(wrapped)".to_owned(),
-        "}".to_owned(),
-        format!(
-            "pub fn from_value_{function_name}(context: Context, value: kdl.JsonValue) -> Result({type_name}, ValueFailure) {{"
+            "pub fn new_{function_name}(context: Context, value: {payload}) -> Result({type_name}, ValueFailure) {{ shell_new(context, {reference_name}, pack_{function_name}, {type_name}(value{wire_argument})) }}"
         ),
         format!(
-            "  use _ <- result.try(runtime.validate_value(prepared(context), {reference_name}, value))"
-        ),
-        format!("  unpack_{function_name}(context, value)"),
-        "}".to_owned(),
-        format!(
-            "pub fn to_value_{function_name}(context: Context, value: {type_name}) -> Result(kdl.JsonValue, ValueFailure) {{"
-        ),
-        format!("  use raw <- result.try(pack_{function_name}(context, value))"),
-        format!(
-            "  use _ <- result.try(runtime.validate_value(prepared(context), {reference_name}, raw))"
-        ),
-        "  Ok(raw)".to_owned(),
-        "}".to_owned(),
-        format!(
-            "pub fn decode_{function_name}(context: Context, wire: String) -> Result({type_name}, ValueFailure) {{"
+            "pub fn from_value_{function_name}(context: Context, value: kdl.JsonValue) -> Result({type_name}, ValueFailure) {{ shell_from_value(context, {reference_name}, unpack_{function_name}, value) }}"
         ),
         format!(
-            "  use raw <- result.try(result.map_error(values.parse_wire(wire), fn(failure) {{ runtime.Wire({reference_name}, failure) }}))"
-        ),
-        format!("  from_value_{function_name}(context, raw)"),
-        "}".to_owned(),
-        format!(
-            "pub fn encode_{function_name}(context: Context, value: {type_name}) -> Result(String, ValueFailure) {{"
-        ),
-        format!("  use raw <- result.try(to_value_{function_name}(context, value))"),
-        format!(
-            "  result.map_error(values.encode_wire(raw), fn(failure) {{ runtime.Wire({reference_name}, failure) }})"
-        ),
-        "}".to_owned(),
-        format!(
-            "pub fn with_defaults_{function_name}(context: Context, wire: String) -> Result({type_name}, ValueFailure) {{"
+            "pub fn to_value_{function_name}(context: Context, value: {type_name}) -> Result(kdl.JsonValue, ValueFailure) {{ shell_to_value(context, {reference_name}, pack_{function_name}, value) }}"
         ),
         format!(
-            "  use raw <- result.try(result.map_error(values.parse_wire(wire), fn(failure) {{ runtime.Wire({reference_name}, failure) }}))"
+            "pub fn decode_{function_name}(context: Context, wire: String) -> Result({type_name}, ValueFailure) {{ shell_decode(context, {reference_name}, unpack_{function_name}, wire) }}"
         ),
         format!(
-            "  use defaulted <- result.try(result.map_error(validation.materialize_defaults(prepared(context), {reference_name}, raw), runtime.Constraint))"
+            "pub fn encode_{function_name}(context: Context, value: {type_name}) -> Result(String, ValueFailure) {{ shell_encode(context, {reference_name}, pack_{function_name}, value) }}"
         ),
         format!(
-            "  unpack_{function_name}(context, validation.defaulted_value(defaulted))"
+            "pub fn with_defaults_{function_name}(context: Context, wire: String) -> Result({type_name}, ValueFailure) {{ shell_with_defaults(context, {reference_name}, unpack_{function_name}, wire) }}"
         ),
-        "}".to_owned(),
     ])
 }
 
@@ -165,40 +788,13 @@ pub(super) fn default_literal(shape: &Value) -> Result<Option<String>> {
     })
 }
 
-fn integer_encoder(profile: &Value, domain: Option<&str>) -> Result<String> {
-    let name = match domain {
-        Some(name) => name,
-        None => text(profile, "default_integer_domain")?,
-    };
-    let binding = list(profile, "integer_domains")?
-        .iter()
-        .find(|binding| binding.get("name").and_then(Value::as_str) == Some(name))
-        .ok_or_else(|| invalid("integer encoding"))?;
-    let forms: Vec<&str> = list(binding, "forms")?
-        .iter()
-        .filter_map(|form| form.get("tag").and_then(Value::as_str))
-        .collect();
-    if forms.contains(&"Number") {
-        Ok("Ok(kdl.JsonValueNum(value.value))".to_owned())
-    } else if forms.contains(&"IntegralDecimal") {
-        Ok("Ok(values.integral_decimal_value(value.value))".to_owned())
-    } else if forms.contains(&"DecimalString") {
-        Ok("Ok(values.decimal_string_value(value.value))".to_owned())
-    } else {
-        Err(invalid("integer encoding"))
-    }
-}
-
-fn domain_option(domain: Option<&str>) -> String {
-    match domain {
-        Some(name) => format!("Some({})", quote(name)),
-        None => "None".to_owned(),
-    }
-}
-
-fn scalar(type_name: &str, shape: &Value, profile: &Value) -> Result<Parts> {
-    let function_name = lower(type_name);
-    let reference = ref_name(type_name);
+fn scalar_parts(
+    type_name: &str,
+    function_name: &str,
+    reference: &str,
+    shape: &Value,
+    profile: &Value,
+) -> Result<Parts> {
     let kind = tag(shape)?;
     let spec = shape.get("value");
     let domain = spec
@@ -207,86 +803,75 @@ fn scalar(type_name: &str, shape: &Value, profile: &Value) -> Result<Parts> {
     let wrapper = spec
         .and_then(|spec| spec.get("wrapper"))
         .and_then(Value::as_str);
-    let (payload, encoded, decoded) = match kind {
+    let (payload, encoded, decoded, wire_field, wire_argument) = match kind {
         "Boolean" => (
             "Bool",
             "Ok(kdl.JsonValueBool(value.value))".to_owned(),
-            format!(
-                "case value {{ kdl.JsonValueBool(value) -> Ok({type_name}(value)) _ -> representation({reference}) }}"
-            ),
+            format!("result.map(skel_unpack_bool({reference}, value), {type_name})"),
+            "",
+            "",
         ),
         "Integer" => (
             "Int",
-            integer_encoder(profile, domain)?,
+            integer_pack_expr(profile, domain, "value.value")?,
             format!(
-                "case validation.integer_value_for_domain(prepared(context), {}, value) {{ Some(integer) -> Ok({type_name}(integer)) None -> representation({reference}) }}",
+                "result.map(skel_unpack_int(context, {reference}, {}, value), {type_name})",
                 domain_option(domain)
             ),
+            "",
+            "",
         ),
         "Decimal" => (
             "String",
             "Ok(kdl.JsonValueDec(value.value))".to_owned(),
-            format!(
-                "case value {{ kdl.JsonValueDec(value) -> Ok({type_name}(value)) _ -> representation({reference}) }}"
-            ),
+            format!("result.map(skel_unpack_dec({reference}, value), {type_name})"),
+            "",
+            "",
         ),
         "String" => match wrapper {
             None => (
                 "String",
                 "Ok(kdl.JsonValueStr(value.value))".to_owned(),
-                format!(
-                    "case value {{ kdl.JsonValueStr(value) -> Ok({type_name}(value)) _ -> representation({reference}) }}"
-                ),
+                format!("result.map(skel_unpack_str({reference}, value), {type_name})"),
+                "",
+                "",
             ),
             Some(wrapper) => (
                 "String",
                 format!(
-                    "result.map_error(result.map(runtime.named_wrapper(prepared(context), {}), fn(wrapper) {{ runtime.wrap_encode(wrapper, value.value) }}), fn(_) {{ runtime.Representation({reference}, \"wrapper encode\") }})",
+                    "skel_pack_str_wrap(context, {reference}, {}, value.value)",
                     quote(wrapper)
                 ),
                 format!(
-                    "use text <- result.try(result.map_error(result.try(runtime.named_wrapper(prepared(context), {}), fn(wrapper) {{ runtime.wrap_decode(wrapper, value) }}), fn(_) {{ runtime.Representation({reference}, \"wrapper decode\") }})) Ok({type_name}(text))",
+                    "result.map(skel_unpack_str_wrap(context, {reference}, {}, value), {type_name})",
                     quote(wrapper)
                 ),
+                "",
+                "",
             ),
         },
-        "Bytes" | "RawBody" => {
-            let bytes_urlsafe = profile
-                .get("bytes_policy")
-                .and_then(|policy| policy.get("alphabet"))
-                .and_then(|alphabet| alphabet.get("tag"))
-                .and_then(Value::as_str)
-                == Some("UrlSafe");
-            let encode_native = if bytes_urlsafe {
-                format!(
-                    "result.map(result.map_error(native.encode_bytes(value.value), fn(_) {{ runtime.Representation({reference}, \"byte outside 0..255\") }}), fn(text) {{ string.replace(string.replace(text, \"+\", \"-\"), \"/\", \"_\") }})"
-                )
-            } else {
-                format!(
-                    "result.map_error(native.encode_bytes(value.value), fn(_) {{ runtime.Representation({reference}, \"byte outside 0..255\") }})"
-                )
-            };
-            (
-                "List(Int)",
-                format!(
-                    "use encoded <- result.try(case value.wire {{ Some(text) -> Ok(text) None -> {encode_native} }}) Ok(runtime.bytes_wire(prepared(context), encoded))"
-                ),
-                format!(
-                    "use payload <- result.try(case graph(context).profile.bytes_policy {{ Some(types.BytesPolicy(wrapper: Some(name), ..)) -> result.map(result.map_error(result.try(runtime.named_wrapper(prepared(context), name), fn(wrapper) {{ runtime.wrap_decode(wrapper, value) }}), fn(_) {{ runtime.Representation({reference}, \"wrapper decode\") }}), kdl.JsonValueStr) _ -> Ok(value) }}) case payload {{ kdl.JsonValueStr(text) -> {{ use bytes <- result.try(result.map_error(native.decode_bytes(text), fn(_) {{ runtime.Representation({reference}, \"invalid base64\") }})) Ok({type_name}(bytes, Some(text))) }} _ -> representation({reference}) }}"
-                ),
-            )
-        }
+        "Bytes" | "RawBody" => (
+            "List(Int)",
+            format!("skel_pack_bytes(context, {reference}, value.value, value.wire)"),
+            format!(
+                "result.map(skel_unpack_bytes(context, {reference}, value), fn(pair) {{ {type_name}(pair.0, pair.1) }})"
+            ),
+            ", wire: Option(String)",
+            ", None",
+        ),
         "Unit" => (
             "Nil",
             "Ok(kdl.JsonValueNull)".to_owned(),
-            format!(
-                "case value {{ kdl.JsonValueNull -> Ok({type_name}(Nil)) _ -> representation({reference}) }}"
-            ),
+            format!("result.map(skel_unpack_unit({reference}, value), {type_name})"),
+            "",
+            "",
         ),
         "Unknown" => (
             "kdl.JsonValue",
             "Ok(value.value)".to_owned(),
             format!("Ok({type_name}(value))"),
+            "",
+            "",
         ),
         _ => return Err(invalid("generated scalar shape")),
     };
@@ -301,13 +886,13 @@ fn scalar(type_name: &str, shape: &Value, profile: &Value) -> Result<Parts> {
                 "fn unpack_{function_name}(context: Context, value: kdl.JsonValue) -> Result({type_name}, ValueFailure) {{ {decoded} }}"
             ),
         ],
+        wire_field,
+        wire_argument,
     })
 }
 
-fn never(type_name: &str) -> Parts {
+fn never_parts(type_name: &str, function_name: &str, reference: &str) -> Parts {
     let payload = format!("{type_name}Payload");
-    let function_name = lower(type_name);
-    let reference = ref_name(type_name);
     Parts {
         payload: payload.clone(),
         declarations: vec![format!("pub type {payload} {{}}")],
@@ -319,46 +904,155 @@ fn never(type_name: &str) -> Parts {
                 "fn unpack_{function_name}(_context: Context, _value: kdl.JsonValue) -> Result({type_name}, ValueFailure) {{ Error(runtime.Representation({reference}, \"Uninhabited\")) }}"
             ),
         ],
+        wire_field: "",
+        wire_argument: "",
     }
 }
 
-fn sealed(type_name: &str, form_tag: &str) -> Parts {
-    let function_name = lower(type_name);
-    let reference = ref_name(type_name);
+fn sealed_parts(type_name: &str, function_name: &str, reference: &str, form_tag: &str) -> Parts {
     Parts {
         payload: "kdl.JsonValue".to_owned(),
         declarations: Vec::new(),
         functions: vec![
             format!(
-                "fn pack_{function_name}(context: Context, value: {type_name}) -> Result(kdl.JsonValue, ValueFailure) {{ use model <- result.try(case graph(context).profile.tag {{ Some(model) -> Ok(model) None -> Error(runtime.Representation({reference}, \"tag model\")) }}) result.map_error(runtime.with_member(model.key, {}, value.value), fn(_) {{ runtime.Representation({reference}, \"sealed encode\") }}) }}",
+                "fn pack_{function_name}(context: Context, value: {type_name}) -> Result(kdl.JsonValue, ValueFailure) {{ skel_pack_sealed(context, {reference}, {}, value.value) }}",
                 quote(form_tag)
             ),
             format!(
                 "fn unpack_{function_name}(_context: Context, value: kdl.JsonValue) -> Result({type_name}, ValueFailure) {{ Ok({type_name}(value)) }}"
             ),
         ],
+        wire_field: "",
+        wire_argument: "",
     }
 }
 
-fn product(type_name: &str, spec: &Value, names: &Names) -> Result<Parts> {
+#[allow(clippy::too_many_arguments)]
+fn product_pack_expr(
+    node_id: &str,
+    reference: &str,
+    spec: &Value,
+    value_var: &str,
+    names: &Names,
+    node_by_id: &HashMap<&str, &Value>,
+    table: &SkeletonTable,
+    skeletons: &mut GleamSkeletons,
+    profile: &Value,
+) -> Result<String> {
+    let skel_id = table
+        .node_skeleton(node_id)
+        .ok_or_else(|| invalid("missing product skeleton"))?
+        .0;
+    let fields = list(spec, "fields")?;
+    skeletons.ensure_product(skel_id, fields.len());
+    let mut args = Vec::with_capacity(fields.len() * 3 + 2);
+    for member in fields {
+        let wire = text(member, "wire_name")?;
+        let variable = product_field_identifier(wire);
+        let child_ref = field(field(member, "slot")?, "type_ref")?;
+        let pack_fn = pack_child_fn(
+            child_ref, reference, names, node_by_id, table, skeletons, profile,
+        )?;
+        args.push(quote(wire));
+        args.push(format!("{value_var}.value.{variable}"));
+        args.push(pack_fn);
+    }
+    args.push(format!("{value_var}.value.extras"));
+    args.push(format!("{value_var}.member_order"));
+    Ok(format!("skel_pack_product_{skel_id}({})", args.join(", ")))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn product_unpack_expr(
+    node_id: &str,
+    type_name: &str,
+    reference: &str,
+    spec: &Value,
+    value_var: &str,
+    anonymous: bool,
+    names: &Names,
+    node_by_id: &HashMap<&str, &Value>,
+    table: &SkeletonTable,
+    skeletons: &mut GleamSkeletons,
+) -> Result<String> {
+    let skel_id = table
+        .node_skeleton(node_id)
+        .ok_or_else(|| invalid("missing product skeleton"))?
+        .0;
+    let fields = list(spec, "fields")?;
+    skeletons.ensure_product(skel_id, fields.len());
+    let payload = format!("{type_name}Payload");
+    let wrapper_ctor = if anonymous {
+        "PreservedProduct"
+    } else {
+        type_name
+    };
+    let mut args = Vec::with_capacity(fields.len() * 2 + 3);
+    args.push(reference.to_owned());
+    args.push(value_var.to_owned());
+    let mut lambda_params = Vec::with_capacity(fields.len() + 2);
+    let mut ctor_args = Vec::with_capacity(fields.len() + 1);
+    for (idx, member) in fields.iter().enumerate() {
+        let wire = text(member, "wire_name")?;
+        let child_ref = field(field(member, "slot")?, "type_ref")?;
+        let unpack_fn = unpack_child_fn(child_ref, reference, names, node_by_id, table, skeletons)?;
+        args.push(quote(wire));
+        args.push(unpack_fn);
+        lambda_params.push(format!("f{idx}"));
+        ctor_args.push(format!("f{idx}"));
+    }
+    lambda_params.push("extras".to_owned());
+    lambda_params.push("order".to_owned());
+    ctor_args.push("extras".to_owned());
+    args.push(format!(
+        "fn({}) {{ {wrapper_ctor}({payload}({}), order) }}",
+        lambda_params.join(", "),
+        ctor_args.join(", ")
+    ));
+    Ok(format!(
+        "skel_unpack_product_{skel_id}({})",
+        args.join(", ")
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn product_parts(
+    node_id: &str,
+    type_name: &str,
+    pack_fn_name: &str,
+    unpack_fn_name: &str,
+    reference: &str,
+    spec: &Value,
+    names: &Names,
+    node_by_id: &HashMap<&str, &Value>,
+    table: &SkeletonTable,
+    skeletons: &mut GleamSkeletons,
+    profile: &Value,
+    anonymous: bool,
+    emit_functions: bool,
+) -> Result<Parts> {
+    let surface = &table.surface;
     let fields = list(spec, "fields")?
         .iter()
         .map(|member| {
             let slot = field(member, "slot")?;
-            let child = names.name(field(slot, "type_ref")?)?.to_owned();
+            let child_ref = field(slot, "type_ref")?;
+            let child_ty = child_type_expr(child_ref, names, node_by_id, surface)?;
             Ok((
-                text(member, "wire_name")?.to_owned(),
                 product_field_identifier(text(member, "wire_name")?),
-                child,
+                child_ty,
             ))
         })
         .collect::<Result<Vec<_>>>()?;
     let payload = format!("{type_name}Payload");
-    let function_name = lower(type_name);
-    let reference = ref_name(type_name);
+    let wrapper_type = if anonymous {
+        format!("PreservedProduct({payload})")
+    } else {
+        type_name.to_owned()
+    };
     let mut slots: Vec<String> = fields
         .iter()
-        .map(|(_, variable, child)| format!("{variable}: types.SlotValue({child})"))
+        .map(|(variable, child_ty)| format!("{variable}: types.SlotValue({child_ty})"))
         .collect();
     slots.push("extras: List(#(String, kdl.JsonValue))".to_owned());
     let declaration = vec![
@@ -366,93 +1060,65 @@ fn product(type_name: &str, spec: &Value, names: &Names) -> Result<Parts> {
         format!("  {payload}({})", slots.join(", ")),
         "}".to_owned(),
     ];
-    let mut pack = vec![format!(
-        "fn pack_{function_name}(context: Context, value: {type_name}) -> Result(kdl.JsonValue, ValueFailure) {{"
-    )];
-    for (_, variable, child) in &fields {
-        pack.push(format!(
-            "  use {variable}_slot <- result.try(runtime.map_slot(value.value.{variable}, fn(item) {{ pack_{}(context, item) }}))",
-            lower(child)
-        ));
-    }
-    let mut members: Vec<String> = fields
-        .iter()
-        .map(|(wire, variable, _)| {
-            format!("runtime.slot_members({}, {variable}_slot)", quote(wire))
-        })
-        .collect();
-    members.push("value.value.extras".to_owned());
-    pack.push(format!(
-        "  Ok(kdl.JsonValueObj(runtime.ordered_members(list.flatten([{}]), value.member_order)))",
-        members.join(", ")
-    ));
-    pack.push("}".to_owned());
-    let wires: Vec<String> = fields.iter().map(|(wire, _, _)| quote(wire)).collect();
-    let mut unpack = vec![
-        format!(
-            "fn unpack_{function_name}(context: Context, value: kdl.JsonValue) -> Result({type_name}, ValueFailure) {{"
-        ),
-        "  case value {".to_owned(),
-        "    kdl.JsonValueObj(members) -> {".to_owned(),
-    ];
-    for (wire, variable, child) in &fields {
-        unpack.push(format!(
-            "      use {variable}_slot <- result.try(runtime.map_slot(runtime.member_slot(members, {}), fn(item) {{ unpack_{}(context, item) }}))",
-            quote(wire),
-            lower(child)
-        ));
-    }
-    unpack.push(format!(
-        "      let extras = list.filter(members, fn(member) {{ !list.contains([{}], member.0) }})",
-        wires.join(", ")
-    ));
-    let mut arguments: Vec<String> = fields
-        .iter()
-        .map(|(_, variable, _)| format!("{variable}_slot"))
-        .collect();
-    arguments.push("extras".to_owned());
-    unpack.push(format!(
-        "      Ok({type_name}({payload}({}), list.map(members, fn(member) {{ member.0 }})))",
-        arguments.join(", ")
-    ));
-    unpack.push("    }".to_owned());
-    unpack.push(format!("    _ -> representation({reference})"));
-    unpack.push("  }".to_owned());
-    unpack.push("}".to_owned());
-    let functions = pack.into_iter().chain(unpack).collect();
+    let functions = if emit_functions {
+        let pack_expr = product_pack_expr(
+            node_id, reference, spec, "value", names, node_by_id, table, skeletons, profile,
+        )?;
+        let unpack_expr = product_unpack_expr(
+            node_id, type_name, reference, spec, "value", anonymous, names, node_by_id, table,
+            skeletons,
+        )?;
+        vec![
+            format!(
+                "fn {pack_fn_name}(context: Context, value: {wrapper_type}) -> Result(kdl.JsonValue, ValueFailure) {{ {pack_expr} }}"
+            ),
+            format!(
+                "fn {unpack_fn_name}(context: Context, value: kdl.JsonValue) -> Result({wrapper_type}, ValueFailure) {{ {unpack_expr} }}"
+            ),
+        ]
+    } else {
+        Vec::new()
+    };
     Ok(Parts {
         payload,
         declarations: declaration,
         functions,
+        wire_field: ", member_order: List(String)",
+        wire_argument: ", []",
     })
 }
 
-fn array(type_name: &str, spec: &Value, names: &Names) -> Result<Parts> {
+#[allow(clippy::too_many_arguments)]
+fn array_parts(
+    type_name: &str,
+    function_name: &str,
+    reference: &str,
+    spec: &Value,
+    names: &Names,
+    node_by_id: &HashMap<&str, &Value>,
+    table: &SkeletonTable,
+    skeletons: &mut GleamSkeletons,
+    profile: &Value,
+) -> Result<Parts> {
     let item = field(spec, "item")?;
-    let child = names.name(field(item, "type_ref")?)?.to_owned();
+    let item_ref = field(item, "type_ref")?;
+    let child_ty = child_type_expr(item_ref, names, node_by_id, &table.surface)?;
     let nullable = flag(item, "nullable")?;
-    let function_name = lower(type_name);
-    let reference = ref_name(type_name);
-    let child_fn = lower(&child);
-    let (payload, pack_body, unpack_body) = if nullable {
+    let pack_fn = pack_child_fn(
+        item_ref, reference, names, node_by_id, table, skeletons, profile,
+    )?;
+    let unpack_fn = unpack_child_fn(item_ref, reference, names, node_by_id, table, skeletons)?;
+    let (payload, pack_helper, unpack_helper) = if nullable {
         (
-            format!("List(Option({child}))"),
-            format!(
-                "result.map(list.try_map(value.value, fn(item) {{ case item {{ None -> Ok(kdl.JsonValueNull) Some(item) -> pack_{child_fn}(context, item) }} }}), kdl.JsonValueArr)"
-            ),
-            format!(
-                "case value {{ kdl.JsonValueArr(items) -> result.map(list.try_map(items, fn(item) {{ case item {{ kdl.JsonValueNull -> Ok(None) _ -> result.map(unpack_{child_fn}(context, item), Some) }} }}), {type_name}) _ -> representation({reference}) }}"
-            ),
+            format!("List(Option({child_ty}))"),
+            "skel_pack_nullable_array",
+            "skel_unpack_nullable_array",
         )
     } else {
         (
-            format!("List({child})"),
-            format!(
-                "result.map(list.try_map(value.value, fn(item) {{ pack_{child_fn}(context, item) }}), kdl.JsonValueArr)"
-            ),
-            format!(
-                "case value {{ kdl.JsonValueArr(items) -> result.map(list.try_map(items, fn(item) {{ unpack_{child_fn}(context, item) }}), {type_name}) _ -> representation({reference}) }}"
-            ),
+            format!("List({child_ty})"),
+            "skel_pack_array",
+            "skel_unpack_array",
         )
     };
     Ok(Parts {
@@ -460,31 +1126,14 @@ fn array(type_name: &str, spec: &Value, names: &Names) -> Result<Parts> {
         declarations: Vec::new(),
         functions: vec![
             format!(
-                "fn pack_{function_name}(context: Context, value: {type_name}) -> Result(kdl.JsonValue, ValueFailure) {{ {pack_body} }}"
+                "fn pack_{function_name}(context: Context, value: {type_name}) -> Result(kdl.JsonValue, ValueFailure) {{ {pack_helper}(context, value.value, fn(_c, item) {{ {{ {pack_fn} }}(item) }}) }}"
             ),
             format!(
-                "fn unpack_{function_name}(context: Context, value: kdl.JsonValue) -> Result({type_name}, ValueFailure) {{ {unpack_body} }}"
+                "fn unpack_{function_name}(context: Context, value: kdl.JsonValue) -> Result({type_name}, ValueFailure) {{ result.map({unpack_helper}(context, {reference}, value, fn(_c, item) {{ {{ {unpack_fn} }}(item) }}), {type_name}) }}"
             ),
         ],
-    })
-}
-
-fn alias(type_name: &str, target: &Value, names: &Names) -> Result<Parts> {
-    let child = names.name(target)?.to_owned();
-    let function_name = lower(type_name);
-    Ok(Parts {
-        payload: child.clone(),
-        declarations: Vec::new(),
-        functions: vec![
-            format!(
-                "fn pack_{function_name}(context: Context, value: {type_name}) -> Result(kdl.JsonValue, ValueFailure) {{ pack_{}(context, value.value) }}",
-                lower(&child)
-            ),
-            format!(
-                "fn unpack_{function_name}(context: Context, value: kdl.JsonValue) -> Result({type_name}, ValueFailure) {{ result.map(unpack_{}(context, value), {type_name}) }}",
-                lower(&child)
-            ),
-        ],
+        wire_field: "",
+        wire_argument: "",
     })
 }
 
@@ -534,65 +1183,84 @@ fn selector_literal(selector: &Value) -> Result<String> {
     })
 }
 
-fn union(type_name: &str, spec: &Value, names: &Names) -> Result<Parts> {
-    let branches = list(spec, "branches")?
-        .iter()
-        .map(|branch| {
-            let target = field(branch, "target")?;
-            Ok((
-                branch,
-                upper_identifier(text(branch, "wire_tag")?, "Variant"),
-                names.name(target)?.to_owned(),
-            ))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let payload = format!("{type_name}Payload");
-    let function_name = lower(type_name);
-    let reference = ref_name(type_name);
+#[allow(clippy::too_many_arguments)]
+fn union_pack_expr(
+    node_id: &str,
+    type_name: &str,
+    reference: &str,
+    spec: &Value,
+    target_expr: &str,
+    names: &Names,
+    node_by_id: &HashMap<&str, &Value>,
+    table: &SkeletonTable,
+    skeletons: &mut GleamSkeletons,
+    profile: &Value,
+) -> Result<String> {
+    let skel_id = table
+        .node_skeleton(node_id)
+        .ok_or_else(|| invalid("missing union skeleton"))?
+        .0;
+    let branches = list(spec, "branches")?;
     if branches.is_empty() {
-        return Ok(Parts {
-            payload: payload.clone(),
-            declarations: vec![format!("pub type {payload} {{}}")],
-            functions: vec![
-                format!(
-                    "fn pack_{function_name}(_context: Context, _value: {type_name}) -> Result(kdl.JsonValue, ValueFailure) {{ Error(runtime.Representation({reference}, \"Uninhabited\")) }}"
-                ),
-                format!(
-                    "fn unpack_{function_name}(_context: Context, _value: kdl.JsonValue) -> Result({type_name}, ValueFailure) {{ Error(runtime.Representation({reference}, \"Uninhabited\")) }}"
-                ),
-            ],
-        });
-    }
-    let mut declaration = vec![format!("pub type {payload} {{")];
-    for (_, variant, child) in &branches {
-        declaration.push(format!("  {type_name}{variant}(value: {child})"));
-    }
-    declaration.push("}".to_owned());
-    let mut functions = vec![
-        format!(
-            "fn pack_{function_name}(context: Context, value: {type_name}) -> Result(kdl.JsonValue, ValueFailure) {{"
-        ),
-        "  case value.value {".to_owned(),
-    ];
-    for (branch, variant, child) in &branches {
-        let encoded = if tag(field(branch, "selector")?)? == "InternalTag" {
-            format!(
-                "runtime.tag_object(graph(context).profile, {reference}, payload, {})",
-                quote(text(branch, "wire_tag")?)
-            )
-        } else {
-            "Ok(payload)".to_owned()
-        };
-        functions.push(format!(
-            "    {type_name}{variant}(value) -> {{ use payload <- result.try(pack_{}(context, value)) {encoded} }}",
-            lower(child)
+        return Ok(format!(
+            "Error(runtime.Representation({reference}, \"Uninhabited\"))"
         ));
     }
-    functions.push("  }".to_owned());
-    functions.push("}".to_owned());
+    let internal_flags: Vec<bool> = match table.shape(SkeletonId(skel_id)) {
+        Some(SkeletonShape::TaggedUnion {
+            branches: skel_branches,
+        }) => skel_branches.iter().map(|b| b.internal_tag).collect(),
+        _ => return Err(invalid("union skeleton mismatch")),
+    };
+    skeletons.ensure_union(skel_id, &internal_flags);
+    let mut arms = Vec::with_capacity(branches.len());
+    for (index, branch) in branches.iter().enumerate() {
+        let target = field(branch, "target")?;
+        let variant = upper_identifier(text(branch, "wire_tag")?, "Variant");
+        let pack_fn = pack_child_fn(
+            target, reference, names, node_by_id, table, skeletons, profile,
+        )?;
+        arms.push(format!(
+            "{type_name}{variant}(item) -> {{ use payload <- result.try({{ {pack_fn} }}(item)) skel_pack_union_{skel_id}(context, {reference}, {index}, {}, payload) }}",
+            quote(text(branch, "wire_tag")?)
+        ));
+    }
+    Ok(format!("case {target_expr} {{ {} }}", arms.join(" ")))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn union_unpack_expr(
+    node_id: &str,
+    type_name: &str,
+    reference: &str,
+    spec: &Value,
+    value_var: &str,
+    anonymous: bool,
+    names: &Names,
+    node_by_id: &HashMap<&str, &Value>,
+    table: &SkeletonTable,
+    skeletons: &mut GleamSkeletons,
+) -> Result<String> {
+    let skel_id = table
+        .node_skeleton(node_id)
+        .ok_or_else(|| invalid("missing union skeleton"))?
+        .0;
+    let branches = list(spec, "branches")?;
+    if branches.is_empty() {
+        return Ok(format!(
+            "Error(runtime.Representation({reference}, \"Uninhabited\"))"
+        ));
+    }
+    let internal_flags: Vec<bool> = match table.shape(SkeletonId(skel_id)) {
+        Some(SkeletonShape::TaggedUnion {
+            branches: skel_branches,
+        }) => skel_branches.iter().map(|b| b.internal_tag).collect(),
+        _ => return Err(invalid("union skeleton mismatch")),
+    };
+    skeletons.ensure_union(skel_id, &internal_flags);
     let selectors = branches
         .iter()
-        .map(|(branch, _, _)| {
+        .map(|branch| {
             Ok(format!(
                 "#({}, {})",
                 quote(text(branch, "wire_tag")?),
@@ -601,24 +1269,121 @@ fn union(type_name: &str, spec: &Value, names: &Names) -> Result<Parts> {
         })
         .collect::<Result<Vec<_>>>()?
         .join(", ");
-    functions.push(format!(
-        "fn unpack_{function_name}(context: Context, value: kdl.JsonValue) -> Result({type_name}, ValueFailure) {{"
-    ));
-    functions.push(format!(
-        "  case runtime.select_branch(prepared(context), [{selectors}], value) {{"
-    ));
-    for (index, (_, variant, child)) in branches.iter().enumerate() {
-        functions.push(format!(
-            "    Ok({index}) -> result.map(unpack_{}(context, value), fn(child) {{ {type_name}({type_name}{variant}(child)) }})",
-            lower(child)
+    let mut arms = Vec::with_capacity(branches.len() + 1);
+    for (index, branch) in branches.iter().enumerate() {
+        let target = field(branch, "target")?;
+        let variant = upper_identifier(text(branch, "wire_tag")?, "Variant");
+        let unpack_fn = unpack_child_fn(target, reference, names, node_by_id, table, skeletons)?;
+        let wrapped = if anonymous {
+            format!("{type_name}{variant}(child)")
+        } else {
+            format!("{type_name}({type_name}{variant}(child))")
+        };
+        arms.push(format!(
+            "{index} -> result.map({{ {unpack_fn} }}({value_var}), fn(child) {{ {wrapped} }})"
         ));
     }
-    functions.push(format!("    _ -> representation({reference})"));
-    functions.push("  }".to_owned());
-    functions.push("}".to_owned());
+    arms.push(format!("_ -> representation({reference})"));
+    Ok(format!(
+        "skel_unpack_union_{skel_id}(context, {reference}, {value_var}, [{selectors}], fn(index) {{ case index {{ {} }} }})",
+        arms.join(" ")
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn union_parts(
+    node_id: &str,
+    type_name: &str,
+    pack_fn_name: &str,
+    unpack_fn_name: &str,
+    reference: &str,
+    spec: &Value,
+    names: &Names,
+    node_by_id: &HashMap<&str, &Value>,
+    table: &SkeletonTable,
+    skeletons: &mut GleamSkeletons,
+    profile: &Value,
+    anonymous: bool,
+    emit_functions: bool,
+) -> Result<Parts> {
+    let surface = &table.surface;
+    let branches = list(spec, "branches")?
+        .iter()
+        .map(|branch| {
+            let target = field(branch, "target")?;
+            let child_ty = child_type_expr(target, names, node_by_id, surface)?;
+            Ok((
+                upper_identifier(text(branch, "wire_tag")?, "Variant"),
+                child_ty,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let payload = format!("{type_name}Payload");
+    let wrapper_type = if anonymous {
+        payload.clone()
+    } else {
+        type_name.to_owned()
+    };
+    if branches.is_empty() {
+        let functions = if emit_functions {
+            vec![
+                format!(
+                    "fn {pack_fn_name}(_context: Context, _value: {wrapper_type}) -> Result(kdl.JsonValue, ValueFailure) {{ Error(runtime.Representation({reference}, \"Uninhabited\")) }}"
+                ),
+                format!(
+                    "fn {unpack_fn_name}(_context: Context, _value: kdl.JsonValue) -> Result({wrapper_type}, ValueFailure) {{ Error(runtime.Representation({reference}, \"Uninhabited\")) }}"
+                ),
+            ]
+        } else {
+            Vec::new()
+        };
+        return Ok(Parts {
+            payload: payload.clone(),
+            declarations: vec![format!("pub type {payload} {{}}")],
+            functions,
+            wire_field: "",
+            wire_argument: "",
+        });
+    }
+    let mut declaration = vec![format!("pub type {payload} {{")];
+    for (variant, child_ty) in &branches {
+        declaration.push(format!("  {type_name}{variant}(value: {child_ty})"));
+    }
+    declaration.push("}".to_owned());
+    let functions = if emit_functions {
+        let match_target = if anonymous { "value" } else { "value.value" };
+        let pack_expr = union_pack_expr(
+            node_id,
+            type_name,
+            reference,
+            spec,
+            match_target,
+            names,
+            node_by_id,
+            table,
+            skeletons,
+            profile,
+        )?;
+        let unpack_expr = union_unpack_expr(
+            node_id, type_name, reference, spec, "value", anonymous, names, node_by_id, table,
+            skeletons,
+        )?;
+        vec![
+            format!(
+                "fn {pack_fn_name}(context: Context, value: {wrapper_type}) -> Result(kdl.JsonValue, ValueFailure) {{ {pack_expr} }}"
+            ),
+            format!(
+                "fn {unpack_fn_name}(context: Context, value: kdl.JsonValue) -> Result({wrapper_type}, ValueFailure) {{ {unpack_expr} }}"
+            ),
+        ]
+    } else {
+        Vec::new()
+    };
     Ok(Parts {
         payload,
         declarations: declaration,
         functions,
+        wire_field: "",
+        wire_argument: "",
     })
 }

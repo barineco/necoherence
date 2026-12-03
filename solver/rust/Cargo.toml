@@ -3,7 +3,7 @@
 
 [package]
 name = "necoherence-solver"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 license = "AGPL-3.0-only"
 description = "Typed transition model solver for necoherence"
@@ -19,7 +19,7 @@ name = "necoherence_solver"
 path = "src/lib.rs"
 
 [dependencies]
-necoherence = { version = "0.3.0", path = "../../packages/rust/adapter" }
+necoherence = { version = "0.4.0", path = "../../packages/rust/adapter" }
 
 [lints.rust]
 unsafe_code = "forbid"
