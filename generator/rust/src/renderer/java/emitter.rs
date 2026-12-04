@@ -1226,7 +1226,7 @@ impl Emitter {
             let rt_comma = if fields.is_empty() { "" } else { "," };
             let known_rt_comma = if known.is_empty() { "" } else { "," };
             line(&mut self.out, &format!("    public static {name} of(Runtime _rt{rt_comma}{}) throws ValueRejection {{ extra={rt}.copyExtra(extra,KNOWN,{type_ref}); {name} {local}=new {name}({}); _rt.context.validate({type_ref},{local}.rawWire(_rt)); return {local}; }}", parameters(&fields), arguments(&fields)));
-            line(&mut self.out, &format!("    public static {name} of(Runtime _rt{known_rt_comma}{}) throws ValueRejection {{ return of(_rt{known_rt_comma}{}{comma}Map.of()); }}", parameters(known), arguments(known)));
+            line(&mut self.out, &format!("    public static {name} of(Runtime _rt{known_rt_comma}{}) throws ValueRejection {{ return of(_rt{known_rt_comma}{},Map.of()); }}", parameters(known), arguments(known)));
         } else {
             line(
                 &mut self.out,

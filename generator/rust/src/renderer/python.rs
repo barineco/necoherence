@@ -168,11 +168,11 @@ impl<'a> StubEmitter<'a> {
         }
         let spec = payload(shape);
         Ok(match kind {
-            "Boolean" => "bool".to_owned(),
-            "Integer" => "int".to_owned(),
+            "Boolean" => "_b.bool".to_owned(),
+            "Integer" => "_b.int".to_owned(),
             "Decimal" => "_values.DecimalLiteral".to_owned(),
-            "String" => "str".to_owned(),
-            "Bytes" | "RawBody" => "bytes".to_owned(),
+            "String" => "_b.str".to_owned(),
+            "Bytes" | "RawBody" => "_b.bytes".to_owned(),
             "Unit" => "None".to_owned(),
             "Never" => "_values.Uninhabited".to_owned(),
             "Unknown" => "Any".to_owned(),
@@ -180,9 +180,9 @@ impl<'a> StubEmitter<'a> {
                 let item = field(spec, "item")?;
                 let inner = self.type_expr(type_id(item)?)?;
                 if nullable(item)? {
-                    format!("list[{inner} | None]")
+                    format!("_b.list[{inner} | None]")
                 } else {
-                    format!("list[{inner}]")
+                    format!("_b.list[{inner}]")
                 }
             }
             _ => "Any".to_owned(),
@@ -226,9 +226,9 @@ impl<'a> StubEmitter<'a> {
                     let mapped = field_attributes(&wire_names);
                     self.push(format!("class {type_name}(Protocol):"));
                     self.push("    @property");
-                    self.push("    def type_id(self) -> str: ...");
+                    self.push("    def type_id(self) -> _b.str: ...");
                     self.push("    @property");
-                    self.push("    def order(self) -> tuple[str, ...]: ...");
+                    self.push("    def order(self) -> _b.tuple[_b.str, ...]: ...");
                     for (i, (_, attr)) in mapped.iter().enumerate() {
                         let slot = field(
                             raw_fields.get(i).ok_or_else(|| invalid("product field"))?,
@@ -254,7 +254,7 @@ impl<'a> StubEmitter<'a> {
                         };
                         self.push("    @property");
                         self.push(format!(
-                            "    def extras(self) -> tuple[tuple[str, {full}], ...]: ..."
+                            "    def extras(self) -> _b.tuple[_b.tuple[_b.str, {full}], ...]: ..."
                         ));
                     }
                     self.push("");
@@ -274,13 +274,17 @@ impl<'a> StubEmitter<'a> {
                     let mapped = field_attributes(&wire_names);
                     self.push(format!("class {type_name}(Protocol):"));
                     self.push("    @property");
-                    self.push("    def type_id(self) -> str: ...");
+                    self.push("    def type_id(self) -> _b.str: ...");
                     self.push("    @property");
-                    self.push("    def order(self) -> tuple[str, ...]: ...");
+                    self.push("    def order(self) -> _b.tuple[_b.str, ...]: ...");
                     for (i, (_, attr)) in mapped.iter().enumerate() {
                         let f = raw_fields.get(i).ok_or_else(|| invalid("sealed field"))?;
                         let leaf = tag(field(f, "leaf")?)?;
-                        let base = if leaf == "Integer" { "int" } else { "str" };
+                        let base = if leaf == "Integer" {
+                            "_b.int"
+                        } else {
+                            "_b.str"
+                        };
                         let ty = if flag(f, "required")? {
                             base.to_owned()
                         } else {
@@ -291,7 +295,9 @@ impl<'a> StubEmitter<'a> {
                     }
                     if tag(field(form, "extras")?)? == "Any" {
                         self.push("    @property");
-                        self.push("    def extras(self) -> tuple[tuple[str, Any], ...]: ...");
+                        self.push(
+                            "    def extras(self) -> _b.tuple[_b.tuple[_b.str, Any], ...]: ...",
+                        );
                     }
                     self.push("");
                 }
@@ -830,13 +836,14 @@ pub(super) fn render_generation(
         stub.push(line);
     }
     stub.push("from __future__ import annotations");
+    stub.push("import builtins as _b");
     stub.push("from collections.abc import Callable, Mapping, Sequence");
     stub.push("from typing import Any, Literal, Protocol, TypeAlias, overload");
-    stub.push("from necoherence import generated_runtime as _gr");
-    stub.push("from necoherence import network_effect as _network");
-    stub.push("from necoherence import semantic_execution as _execution");
-    stub.push("from necoherence import signature_values as _values");
-    stub.push("from necoherence import type_signatures as _ts");
+    stub.push("import necoherence.generated_runtime as _gr");
+    stub.push("import necoherence.network_effect as _network");
+    stub.push("import necoherence.semantic_execution as _execution");
+    stub.push("import necoherence.signature_values as _values");
+    stub.push("import necoherence.type_signatures as _ts");
     stub.push("");
     stub.emit_types()?;
     stub.emit_operations()?;

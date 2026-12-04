@@ -16,7 +16,7 @@ cargo install necoherence-generator
 
 ```toml
 [dependencies]
-necoherence-generator = "0.4.0"
+necoherence-generator = "0.4.1"
 ```
 
 ## 使用例

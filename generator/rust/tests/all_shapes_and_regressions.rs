@@ -832,3 +832,147 @@ fn adversarial_identifiers_render_cleanly_on_non_collision_rejecting_targets() {
         }
     }
 }
+
+#[test]
+fn java_empty_open_product_emits_valid_zero_arg_of_overload() {
+    let source = sample_source();
+    let library = TypeSignatureLibrary {
+        schema: "ncoh-type-signatures@1".into(),
+        identity: "regression.empty_open".into(),
+        revision: "1".into(),
+        profile: rich_profile(),
+        sources: vec![source],
+        provenance: vec![],
+        groups: vec![],
+        annotations: vec![],
+        nodes: vec![
+            TypeNodeInput {
+                id: "str_plain".into(),
+                shape: Shape::String(plain_string_spec(None)),
+            },
+            TypeNodeInput {
+                id: "empty_open".into(),
+                shape: Shape::Product(SignatureProduct {
+                    fields: vec![],
+                    extras: SignatureExtraMembers::Allow {
+                        key_format: None,
+                        value: SignatureElementContract {
+                            type_id: "str_plain".into(),
+                            nullable: true,
+                        },
+                    },
+                }),
+            },
+        ],
+        definitions: vec![DefinitionInput {
+            id: "empty_open_def".into(),
+            wire_identity: "EmptyOpen".into(),
+            shape: SignatureDefinitionShape::Value("empty_open".into()),
+        }],
+    };
+    let entrypoints = vec![SignatureEntrypoint {
+        identity: "empty_open".into(),
+        definition: "empty_open_def".into(),
+    }];
+    let input = assemble_signature_generation(library, None, entrypoints).unwrap();
+    let expected = ExpectedSignatureBasis::of_input(&input);
+    let exchange = encode_signature_generation(&input).unwrap();
+    let target = Target::Java(JavaTarget {
+        package_name: "regression".into(),
+        class_name: "EmptyOpen".into(),
+    });
+    let options = RenderOptions {
+        demand: None,
+        graph_asset_name: "empty_open.graph.json.gz".into(),
+    };
+    let artifacts = render_signature_exchange(&target, &expected, &exchange, &options)
+        .expect("empty open product should render for Java");
+    assert!(
+        !artifacts.primary_source.contains("of(_rtMap.of())"),
+        "Java empty open product must separate _rt and Map.of() with a comma"
+    );
+    assert!(
+        artifacts
+            .primary_source
+            .contains("of(Runtime _rt) throws ValueRejection { return of(_rt,Map.of()); }"),
+        "Java empty open product must emit valid zero-field of(Runtime _rt) overload"
+    );
+}
+
+#[test]
+fn python_stub_qualifies_builtins_against_field_name_shadowing() {
+    let source = sample_source();
+    let library = TypeSignatureLibrary {
+        schema: "ncoh-type-signatures@1".into(),
+        identity: "regression.py_shadow".into(),
+        revision: "1".into(),
+        profile: rich_profile(),
+        sources: vec![source],
+        provenance: vec![],
+        groups: vec![],
+        annotations: vec![],
+        nodes: vec![
+            TypeNodeInput {
+                id: "str_plain".into(),
+                shape: Shape::String(plain_string_spec(None)),
+            },
+            TypeNodeInput {
+                id: "str_list".into(),
+                shape: Shape::Array(SignatureArray {
+                    item: SignatureElementContract {
+                        type_id: "str_plain".into(),
+                        nullable: false,
+                    },
+                    minimum: None,
+                    maximum: None,
+                }),
+            },
+            TypeNodeInput {
+                id: "shadow_product".into(),
+                shape: Shape::Product(SignatureProduct {
+                    fields: vec![
+                        SignatureField {
+                            wire_name: "list".into(),
+                            slot: SignatureSlot {
+                                type_id: "str_plain".into(),
+                                required: false,
+                                nullable: false,
+                            },
+                        },
+                        SignatureField {
+                            wire_name: "items".into(),
+                            slot: SignatureSlot {
+                                type_id: "str_list".into(),
+                                required: false,
+                                nullable: false,
+                            },
+                        },
+                    ],
+                    extras: SignatureExtraMembers::Reject,
+                }),
+            },
+        ],
+        definitions: vec![DefinitionInput {
+            id: "shadow_def".into(),
+            wire_identity: "Shadow".into(),
+            shape: SignatureDefinitionShape::Value("shadow_product".into()),
+        }],
+    };
+    let entrypoints = vec![SignatureEntrypoint {
+        identity: "shadow".into(),
+        definition: "shadow_def".into(),
+    }];
+    let input = assemble_signature_generation(library, None, entrypoints).unwrap();
+    let expected = ExpectedSignatureBasis::of_input(&input);
+    let exchange = encode_signature_generation(&input).unwrap();
+    let options = RenderOptions {
+        demand: None,
+        graph_asset_name: "shadow.graph.json.gz".into(),
+    };
+    let artifacts = render_signature_exchange(&Target::Python, &expected, &exchange, &options)
+        .expect("shadow product should render for Python");
+    let stub = artifacts.type_stub.as_deref().expect("Python stub");
+    assert!(stub.contains("import builtins as _b"));
+    assert!(stub.contains("def list(self) -> _b.str | None: ..."));
+    assert!(stub.contains("def items(self) -> _b.list[_b.str] | None: ..."));
+}
