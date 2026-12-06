@@ -126,6 +126,7 @@ pub struct SkeletonTable {
     pub shapes: Vec<SkeletonShape>,
     pub node_skeletons: BTreeMap<String, SkeletonId>,
     pub wire_meta: BTreeMap<String, WireNodeMeta>,
+    pub non_array_cyclic_scc: BTreeMap<String, usize>,
 }
 
 impl SkeletonTable {
@@ -139,6 +140,18 @@ impl SkeletonTable {
 
     pub fn meta(&self, id: &str) -> Option<&WireNodeMeta> {
         self.wire_meta.get(id)
+    }
+
+    pub fn needs_box(&self, parent_raw_id: &str, child_raw_id: &str) -> bool {
+        let parent = self.surface.resolve_alias(parent_raw_id);
+        let child = self.surface.resolve_alias(child_raw_id);
+        match (
+            self.non_array_cyclic_scc.get(parent),
+            self.non_array_cyclic_scc.get(child),
+        ) {
+            (Some(parent_scc), Some(child_scc)) => parent_scc == child_scc,
+            _ => false,
+        }
     }
 
     pub fn closed_skeleton_count(&self) -> usize {
@@ -348,14 +361,18 @@ fn compute_referenced_anon_carriers(
     }
 }
 
-fn tarjan_cyclic_nodes(ids: &[&str], edges: &HashMap<&str, Vec<&str>>) -> HashSet<String> {
+fn tarjan_cyclic_scc_map(
+    ids: &[&str],
+    edges: &HashMap<&str, Vec<&str>>,
+) -> BTreeMap<String, usize> {
     struct State<'a> {
         index: usize,
+        next_scc: usize,
         indices: HashMap<&'a str, usize>,
         lowlink: HashMap<&'a str, usize>,
         stack: Vec<&'a str>,
         on_stack: HashSet<&'a str>,
-        cyclic: HashSet<String>,
+        cyclic_scc: BTreeMap<String, usize>,
     }
 
     fn strongconnect<'a>(
@@ -407,8 +424,10 @@ fn tarjan_cyclic_nodes(ids: &[&str], edges: &HashMap<&str, Vec<&str>>) -> HashSe
                 }
             }
             if component.len() > 1 || self_loop {
+                let scc_id = state.next_scc;
+                state.next_scc += 1;
                 for member in component {
-                    state.cyclic.insert(member.to_owned());
+                    state.cyclic_scc.insert(member.to_owned(), scc_id);
                 }
             }
         }
@@ -416,18 +435,57 @@ fn tarjan_cyclic_nodes(ids: &[&str], edges: &HashMap<&str, Vec<&str>>) -> HashSe
 
     let mut state = State {
         index: 0,
+        next_scc: 0,
         indices: HashMap::new(),
         lowlink: HashMap::new(),
         stack: Vec::new(),
         on_stack: HashSet::new(),
-        cyclic: HashSet::new(),
+        cyclic_scc: BTreeMap::new(),
     };
     for &id in ids {
         if !state.indices.contains_key(id) {
             strongconnect(id, edges, &mut state);
         }
     }
-    state.cyclic
+    state.cyclic_scc
+}
+
+fn tarjan_cyclic_nodes(ids: &[&str], edges: &HashMap<&str, Vec<&str>>) -> HashSet<String> {
+    tarjan_cyclic_scc_map(ids, edges).into_keys().collect()
+}
+
+fn compute_non_array_cyclic_scc(
+    nodes: &[TypeNodeInput],
+    node_map: &HashMap<&str, &TypeNodeInput>,
+) -> BTreeMap<String, usize> {
+    let all_ids: Vec<&str> = nodes.iter().map(|node| node.id.as_str()).collect();
+    let mut edges: HashMap<&str, Vec<&str>> = HashMap::with_capacity(all_ids.len());
+    for node in nodes {
+        let targets: Vec<&str> = match &node.shape {
+            Shape::Product(spec) => spec
+                .fields
+                .iter()
+                .map(|field| field.slot.type_id.as_str())
+                .filter(|target| node_map.contains_key(target))
+                .collect(),
+            Shape::TaggedUnion(spec) => spec
+                .branches
+                .iter()
+                .map(|branch| branch.target.as_str())
+                .filter(|target| node_map.contains_key(target))
+                .collect(),
+            Shape::Alias { target } => {
+                if node_map.contains_key(target.as_str()) {
+                    vec![target.as_str()]
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => Vec::new(),
+        };
+        edges.insert(node.id.as_str(), targets);
+    }
+    tarjan_cyclic_scc_map(&all_ids, &edges)
 }
 
 fn compute_cyclic_anon_nodes(
@@ -628,6 +686,7 @@ pub fn build_skeleton_table_for_public_roots(
         all_edges.insert(node.id.as_str(), resolved_children(node, &resolved_aliases));
     }
     let cyclic_nodes = tarjan_cyclic_nodes(&all_ids, &all_edges);
+    let non_array_cyclic_scc = compute_non_array_cyclic_scc(&library.nodes, &node_map);
 
     let mut interner = Interner {
         node_map: &node_map,
@@ -719,5 +778,235 @@ pub fn build_skeleton_table_for_public_roots(
         shapes,
         node_skeletons,
         wire_meta,
+        non_array_cyclic_scc,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use necoherence::semantic_types::{
+        IntegerDomain, IntegerDomainBinding, IntegerForm, NumberModel, ProfileRef, SourceIdentity,
+        StringSpec,
+    };
+    use necoherence::type_signatures::{
+        DefinitionInput, SignatureArray, SignatureElementContract, SignatureField,
+        SignatureProduct, SignatureSlot, SignatureUnion, SignatureUnionBranch,
+        ValueSemanticProfile,
+    };
+
+    fn test_library(nodes: Vec<TypeNodeInput>, definitions: Vec<DefinitionInput>) -> TypeSignatureLibrary {
+        let reference = ProfileRef {
+            identity: "skeleton-unit-profile".into(),
+            revision: "1".into(),
+            content_digest: "a".repeat(64),
+        };
+        TypeSignatureLibrary {
+            schema: "ncoh-type-signatures@1".into(),
+            identity: "skeleton.unit".into(),
+            revision: "1".into(),
+            profile: ValueSemanticProfile {
+                reference: reference.clone(),
+                source_refs: vec![],
+                integer_domains: vec![IntegerDomainBinding {
+                    name: "integer".into(),
+                    reference,
+                    range: IntegerDomain::Unbounded,
+                    forms: vec![IntegerForm::Number],
+                }],
+                default_integer_domain: "integer".into(),
+                numbers: NumberModel { decimals: false },
+                grapheme_rules: None,
+                format_bindings: vec![],
+                wrappers: vec![],
+                tag: None,
+                bytes_policy: None,
+            },
+            sources: vec![SourceIdentity {
+                repository: "skeleton-unit".into(),
+                revision: "1".into(),
+                path: "unit".into(),
+                content_digest: "b".repeat(64),
+            }],
+            provenance: vec![],
+            groups: vec![],
+            annotations: vec![],
+            nodes,
+            definitions,
+        }
+    }
+
+    fn text_node(id: &str) -> TypeNodeInput {
+        TypeNodeInput {
+            id: id.into(),
+            shape: Shape::String(StringSpec {
+                format: None,
+                lengths: vec![],
+                wrapper: None,
+                const_value: None,
+                enum_values: None,
+                examples: vec![],
+                default_value: None,
+            }),
+        }
+    }
+
+    fn optional_field(wire_name: &str, type_id: &str) -> SignatureField {
+        SignatureField {
+            wire_name: wire_name.into(),
+            slot: SignatureSlot {
+                type_id: type_id.into(),
+                required: false,
+                nullable: false,
+            },
+        }
+    }
+
+    #[test]
+    fn needs_box_detects_non_array_cycles_and_excludes_array_and_extras_cycles(
+    ) -> Result<(), RenderFailure> {
+        let nodes = vec![
+            text_node("leaf"),
+            TypeNodeInput {
+                id: "self_rec".into(),
+                shape: Shape::Product(SignatureProduct {
+                    fields: vec![
+                        optional_field("label", "leaf"),
+                        optional_field("next", "self_rec"),
+                    ],
+                    extras: SignatureExtraMembers::Reject,
+                }),
+            },
+            TypeNodeInput {
+                id: "wrapper".into(),
+                shape: Shape::Product(SignatureProduct {
+                    fields: vec![optional_field("rec", "self_rec")],
+                    extras: SignatureExtraMembers::Reject,
+                }),
+            },
+            TypeNodeInput {
+                id: "mutual_a".into(),
+                shape: Shape::Product(SignatureProduct {
+                    fields: vec![optional_field("b", "mutual_b")],
+                    extras: SignatureExtraMembers::Reject,
+                }),
+            },
+            TypeNodeInput {
+                id: "mutual_b".into(),
+                shape: Shape::Product(SignatureProduct {
+                    fields: vec![optional_field("a", "mutual_a")],
+                    extras: SignatureExtraMembers::Reject,
+                }),
+            },
+            TypeNodeInput {
+                id: "pub_alias_cycle".into(),
+                shape: Shape::Alias {
+                    target: "anon_alias_only_rec".into(),
+                },
+            },
+            TypeNodeInput {
+                id: "anon_alias_only_rec".into(),
+                shape: Shape::Product(SignatureProduct {
+                    fields: vec![optional_field("back", "pub_alias_cycle")],
+                    extras: SignatureExtraMembers::Reject,
+                }),
+            },
+            TypeNodeInput {
+                id: "priv_alias_parent".into(),
+                shape: Shape::Product(SignatureProduct {
+                    fields: vec![optional_field("back", "priv_alias_to_parent")],
+                    extras: SignatureExtraMembers::Reject,
+                }),
+            },
+            TypeNodeInput {
+                id: "priv_alias_to_parent".into(),
+                shape: Shape::Alias {
+                    target: "priv_alias_parent".into(),
+                },
+            },
+            TypeNodeInput {
+                id: "union_cycle".into(),
+                shape: Shape::TaggedUnion(SignatureUnion {
+                    branches: vec![SignatureUnionBranch {
+                        target: "union_member".into(),
+                        wire_tag: "m".into(),
+                        selector: BranchSelector::Otherwise,
+                    }],
+                }),
+            },
+            TypeNodeInput {
+                id: "union_member".into(),
+                shape: Shape::Product(SignatureProduct {
+                    fields: vec![optional_field("u", "union_cycle")],
+                    extras: SignatureExtraMembers::Reject,
+                }),
+            },
+            TypeNodeInput {
+                id: "arr_outer".into(),
+                shape: Shape::Array(SignatureArray {
+                    item: SignatureElementContract {
+                        type_id: "arr_inner".into(),
+                        nullable: false,
+                    },
+                    minimum: None,
+                    maximum: None,
+                }),
+            },
+            TypeNodeInput {
+                id: "arr_inner".into(),
+                shape: Shape::Product(SignatureProduct {
+                    fields: vec![optional_field("back", "arr_outer")],
+                    extras: SignatureExtraMembers::Reject,
+                }),
+            },
+            TypeNodeInput {
+                id: "extras_rec".into(),
+                shape: Shape::Product(SignatureProduct {
+                    fields: vec![optional_field("label", "leaf")],
+                    extras: SignatureExtraMembers::Allow {
+                        key_format: None,
+                        value: SignatureElementContract {
+                            type_id: "extras_rec".into(),
+                            nullable: false,
+                        },
+                    },
+                }),
+            },
+        ];
+        let defs = vec![
+            "self_rec",
+            "wrapper",
+            "mutual_a",
+            "pub_alias_cycle",
+            "priv_alias_parent",
+            "union_cycle",
+            "arr_outer",
+            "extras_rec",
+        ]
+        .into_iter()
+        .map(|id| DefinitionInput {
+            id: format!("def_{id}"),
+            wire_identity: id.into(),
+            shape: SignatureDefinitionShape::Value(id.into()),
+        })
+        .collect();
+
+        let library = test_library(nodes, defs);
+        let table = build_skeleton_table(&library, &[])?;
+
+        assert!(table.needs_box("self_rec", "self_rec"));
+        assert!(!table.needs_box("self_rec", "leaf"));
+        assert!(!table.needs_box("wrapper", "self_rec"));
+        assert!(table.needs_box("mutual_a", "mutual_b"));
+        assert!(table.needs_box("mutual_b", "mutual_a"));
+        assert!(table.needs_box("pub_alias_cycle", "pub_alias_cycle"));
+        assert!(table.needs_box("anon_alias_only_rec", "pub_alias_cycle"));
+        assert!(table.needs_box("priv_alias_parent", "priv_alias_to_parent"));
+        assert!(table.needs_box("union_cycle", "union_member"));
+        assert!(table.needs_box("union_member", "union_cycle"));
+        assert!(!table.needs_box("arr_inner", "arr_outer"));
+        assert!(!table.needs_box("arr_outer", "arr_inner"));
+        assert!(!table.needs_box("extras_rec", "extras_rec"));
+        Ok(())
+    }
 }

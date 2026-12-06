@@ -16,7 +16,7 @@ path = "src/lib.rs"
 
 [dependencies]
 necoherence = { version = "0.4.0", path = "../../packages/rust/adapter" }
-necoherence-generator = { version = "0.4.1", path = "../../generator/rust" }
+necoherence-generator = { version = "0.4.2", path = "../../generator/rust" }
 necoherence-solver = { version = "0.4.0", path = "../../solver/rust" }
 necoherence-composition-solver = { version = "0.4.0", path = "../../solver/composition/rust" }
 num-bigint = "0.4"

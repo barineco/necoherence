@@ -834,7 +834,17 @@ fn main(){
 }
 
 fn recursive_construction_generation() -> SignatureGenerationInput {
-    let library = Arc::new(library());
+    let mut declaration = library();
+    if let Some(node) = declaration.nodes.iter_mut().find(|node| node.id == "text") {
+        if let Shape::String(spec) = &mut node.shape {
+            spec.lengths.push(LengthBound {
+                unit: StringLengthUnit::UnicodeScalars,
+                minimum: Some(1u8.into()),
+                maximum: None,
+            });
+        }
+    }
+    let library = Arc::new(declaration);
     let graph = check_type_signatures(&library).unwrap();
     let text = slot("text", true, false);
     let amount = slot("integer", true, false);
@@ -1063,15 +1073,14 @@ impl composed::Providers for Host {
         assert_eq!(input.content.0,"initial text");
         assert_eq!(input.amount.0,rt::BigInt::parse_bytes(b"900719925474099312345678901234567890",10).unwrap());
         Ok(composed::Function0Outcome::Outcome0(composed::Function0Outcome0{
-            output:inner{content:Some(rt::JsonValue::Str("produced text".into())),body:None,amount:Some(rt::JsonValue::Num(rt::BigInt::parse_bytes(b"900719925474099312345678901234567890",10).unwrap()))},
+            output:inner{content:text("produced text".into()),body:None,amount:Some(integer(rt::BigInt::parse_bytes(b"900719925474099312345678901234567890",10).unwrap()))},
         }))
     }
     fn call_1(&mut self,input:composed::Function1Input)->std::result::Result<composed::Function1Outcome,necoherence::semantic_execution::ExecutionFailure>{
-        let Some(rt::JsonValue::Obj(members))=&input.payload.payload else { panic!("nested construction missing"); };
-        assert!(members.iter().any(|(key,value)|key=="content"&&value==&rt::JsonValue::Str("produced text".into())));
-        assert!(members.iter().any(|(key,value)|key=="amount"&&matches!(value,rt::JsonValue::Num(number) if number.to_string()=="900719925474099312345678901234567890")));
+        assert_eq!(input.payload.payload.content.0,"produced text");
+        assert_eq!(input.payload.payload.amount.as_ref().map(|v|v.0.to_string()).as_deref(),Some("900719925474099312345678901234567890"));
         Ok(composed::Function1Outcome::Outcome0(composed::Function1Outcome0{
-            output:inner{content:Some(if self.invalid { rt::JsonValue::Bool(true) } else { rt::JsonValue::Str("selected".into()) }),body:None,amount:Some(rt::JsonValue::Num(rt::BigInt::parse_bytes(b"900719925474099312345678901234567890",10).unwrap()))},
+            output:inner{content:text(if self.invalid { "".into() } else { "selected".into() }),body:None,amount:Some(integer(rt::BigInt::parse_bytes(b"900719925474099312345678901234567890",10).unwrap()))},
         }))
     }
 }
@@ -1092,8 +1101,8 @@ fn main(){
         definition_ref:necoherence::semantic_types::DefinitionRef{source:text_ref.source.clone(),name:text_ref.definition_name.clone()},
         origin:(&text_ref).into(),
         value_path:vec![necoherence::semantic_types::PathStep::Field("content".into())],
-        condition:necoherence::semantic_types::ValueCondition::WrongValueKind("string".into()),
-        observed:necoherence::semantic_types::SlotValue::Present(rt::JsonValue::Bool(true)),
+        condition:necoherence::semantic_types::ValueCondition::StringLength,
+        observed:necoherence::semantic_types::SlotValue::Present(rt::JsonValue::Str("".into())),
         reference_trace:vec![inner_ref],
     };
     assert!(matches!(invalid,ExecuteOnce::Execution(necoherence::semantic_execution::RunFailure{cause:necoherence::semantic_execution::ExecutionFailure::Value(necoherence::semantic_execution::ValidationFailure::Value(ref failure)),..}) if failure==&expected));
@@ -1208,7 +1217,7 @@ fn variants_guard_selects_the_declared_tag_branch() {
 struct Host;
 impl composed::Providers for Host { }
 fn main(){
-    let value=variant::sealed(rt::JsonValue::Obj(vec![]));
+    let value=variant::sealed(sealed(rt::JsonValue::Obj(vec![])));
     let result=execute_once!(; composed::Arguments{argument:value.clone()},Host).unwrap();
     assert!(matches!(result,composed::Result::Success(composed::Success{result:sealed(_)})));
 }
@@ -1513,7 +1522,7 @@ fn main(){
     let generation=initialize_from_bytes(include_bytes!("../graph.json.gz")).unwrap();
     let context=initialize(&generation).unwrap();
     let input=composed::Arguments{
-        argument:decimal_source{amount:Some(rt::JsonValue::Dec("1e3".into()))},
+        argument:decimal_source{amount:integer_projected(rt::BigInt::from(1000u32))},
     };
     let output=execute_once!(; input,Host).unwrap();
     assert!(matches!(output,composed::Result::Success(composed::Success{projected:integer_projected(ref projected),supplied:integer_projected(ref supplied)}) if projected==&rt::BigInt::from(1000u32) && supplied==&rt::BigInt::from(1000u32)));

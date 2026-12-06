@@ -1021,7 +1021,16 @@ fn heterogeneous_mutual_recursion_and_public_alias_to_anon_render_across_all_fiv
             Target::Rust => {
                 assert!(!rendered.contains("pub struct anon_label("));
                 assert!(!rendered.contains("pub struct anon_items("));
-                assert!(rendered.contains("pub struct pub_alias_to_anon_array("));
+                assert!(rendered.contains("pub struct pub_alias_to_anon_array(pub Vec<String>);"));
+                assert!(rendered.contains("pub label:String,pub next:Option<Box<self_rec>>,"));
+                assert!(rendered.contains("pub inner:Option<Box<t1_inner>>,"));
+                assert!(rendered.contains("pub back:Option<Box<t1_outer>>,"));
+                assert!(rendered.contains("pub struct t2_outer(pub Vec<t2_inner>);"));
+                assert!(rendered.contains("pub back:Option<t2_outer>,"));
+                assert!(!rendered.contains("impl WireValue for t1_inner"));
+                assert!(!rendered.contains("impl WireValue for t2_inner"));
+                assert!(rendered.contains("impl t1_inner { #[allow(dead_code)] fn _write_wire_internal"));
+                assert!(rendered.contains("impl t2_inner { #[allow(dead_code)] fn _write_wire_internal"));
             }
             Target::Python => {
                 let stub = artifacts.type_stub.as_deref().unwrap();
@@ -1108,4 +1117,87 @@ fn invalid_cyclic_alias_and_opaque_nodes_are_rejected() {
         ),
         "Opaque node must fail with UndefinedType"
     );
+}
+
+#[test]
+fn rust_boxes_public_and_private_alias_mediated_cycles_and_keeps_anon_composites_internal() {
+    let nodes = vec![
+        TypeNodeInput {
+            id: "pub_alias_rec".into(),
+            shape: Shape::Alias {
+                target: "anon_alias_only_rec".into(),
+            },
+        },
+        TypeNodeInput {
+            id: "anon_alias_only_rec".into(),
+            shape: Shape::Product(SignatureProduct {
+                fields: vec![SignatureField {
+                    wire_name: "back".into(),
+                    slot: SignatureSlot {
+                        type_id: "pub_alias_rec".into(),
+                        required: false,
+                        nullable: false,
+                    },
+                }],
+                extras: SignatureExtraMembers::Reject,
+            }),
+        },
+        TypeNodeInput {
+            id: "priv_alias_parent".into(),
+            shape: Shape::Product(SignatureProduct {
+                fields: vec![SignatureField {
+                    wire_name: "back".into(),
+                    slot: SignatureSlot {
+                        type_id: "priv_alias_to_parent".into(),
+                        required: false,
+                        nullable: false,
+                    },
+                }],
+                extras: SignatureExtraMembers::Reject,
+            }),
+        },
+        TypeNodeInput {
+            id: "priv_alias_to_parent".into(),
+            shape: Shape::Alias {
+                target: "priv_alias_parent".into(),
+            },
+        },
+    ];
+    let defs = vec![
+        DefinitionInput {
+            id: "d_pub_alias".into(),
+            wire_identity: "PubAliasRec".into(),
+            shape: SignatureDefinitionShape::Value("pub_alias_rec".into()),
+        },
+        DefinitionInput {
+            id: "d_priv_alias".into(),
+            wire_identity: "PrivAliasParent".into(),
+            shape: SignatureDefinitionShape::Value("priv_alias_parent".into()),
+        },
+    ];
+    let lib = make_library("alias.cycles", preset_a_profile(), nodes, defs);
+    let entrypoints = vec![
+        SignatureEntrypoint {
+            identity: "pub_alias".into(),
+            definition: "d_pub_alias".into(),
+        },
+        SignatureEntrypoint {
+            identity: "priv_alias".into(),
+            definition: "d_priv_alias".into(),
+        },
+    ];
+    let input = assemble_signature_generation(lib, None, entrypoints).unwrap();
+    let expected = ExpectedSignatureBasis::of_input(&input);
+    let exchange = encode_signature_generation(&input).unwrap();
+    let opts = RenderOptions {
+        demand: None,
+        graph_asset_name: "alias-cycles.graph.json.gz".into(),
+    };
+    let rendered = render_signature_exchange(&Target::Rust, &expected, &exchange, &opts)
+        .unwrap()
+        .primary_source;
+    assert!(rendered.contains("pub struct pub_alias_rec {pub back:Option<Box<pub_alias_rec>>,}"));
+    assert!(rendered.contains("pub struct priv_alias_parent {pub back:Option<Box<priv_alias_parent>>,}"));
+    assert!(!rendered.contains("impl WireValue for anon_alias_only_rec"));
+    assert!(!rendered.contains("pub struct priv_alias_to_parent"));
 }

@@ -1912,7 +1912,7 @@ impl Owner {
     ) -> necoherence::semantic_execution::NetworkBinding<EffectInput, EffectResult> {
         let (label, value) = match self.mode {
             0 => ("external", EffectResult::Outcome1(EffectOutcome1 {
-                reason: Some(rt::JsonValue::Str("outside".into())),
+                reason: text("outside".into()),
             })),
             1 => ("ok", EffectResult::Outcome0(EffectOutcome0 {})),
             _ => ("external", EffectResult::Outcome0(EffectOutcome0 {})),
@@ -1939,7 +1939,7 @@ fn main() {
     let reference = &graph(&generation).nodes.iter().find(|node| node.reference.definition_name.as_ref() == "product").unwrap().reference;
     assert!(decode::<product>(&context, reference, "{}").is_err());
     let defaulted = decode_with_defaults::<product>(&context, reference, "{}").unwrap();
-    assert_eq!(defaulted.value().value, Some(rt::JsonValue::Str("ok".into())));
+    assert_eq!(defaulted.value().value, text("ok".into()));
     assert_eq!(defaulted.encode().unwrap(), "{\"value\":\"ok\"}");
     let mut incomplete_graph = graph(&generation).clone();
     let text_reference = incomplete_graph.nodes.iter().find(|node| node.reference.definition_name.as_ref() == "text").unwrap().reference.clone();
@@ -1955,8 +1955,8 @@ fn main() {
     assert_eq!(reasons[0].origin, necoherence::semantic_types::OccurrenceRef::from(&text_reference));
     let ordered_reference = &graph(&generation).nodes.iter().find(|node| node.reference.definition_name.as_ref() == "ordered_product").unwrap().reference;
     let ordered = decode_with_defaults::<ordered_product>(&context, ordered_reference, r#"{"2":"extraA","second":"kept","1":"extraB"}"#).unwrap();
-    assert_eq!(ordered.value().first, Some(rt::JsonValue::Str("ok".into())));
-    assert_eq!(ordered.value().second, Some(rt::JsonValue::Str("kept".into())));
+    assert_eq!(ordered.value().first, text("ok".into()));
+    assert_eq!(ordered.value().second, text("kept".into()));
     assert_eq!(ordered.value().extras.len(), 2);
     assert_eq!(ordered.applications().len(), 1);
     assert_eq!(necoherence::exact_json::bounded_json_parse(&ordered.encode().unwrap()), necoherence::exact_json::bounded_json_parse(r#"{"1":"extraB","2":"extraA","first":"ok","second":"kept"}"#));
@@ -1975,7 +1975,7 @@ fn main() {
     roundtrip(
         &context,
         product {
-            value: Some(rt::JsonValue::Str("ok".into())),
+            value: text("ok".into()),
         },
     );
     let sealed_wire = sealed(rt::JsonValue::Obj(vec![
@@ -1987,7 +1987,7 @@ fn main() {
     assert_eq!(sealed_value.write_wire(&context).unwrap(), sealed_wire);
     roundtrip(
         &context,
-        choice::text(rt::JsonValue::Str("ok".into())),
+        choice::text(text("ok".into())),
     );
     assert!(read_checked::<product>(&context, rt::JsonValue::Obj(vec![("extra".into(), rt::JsonValue::Bool(true))]),
     )
@@ -2266,8 +2266,8 @@ fn generated_keyword_fields_preserve_type_label_wire_and_defaults() {
     let input = assemble_signature_generation(declaration, None, operation_entrypoints()).unwrap();
     let rendered = render_admitted(&input);
     let source = &rendered.primary_source;
-    assert!(source.contains("pub field_type:Option<rt::JsonValue>"));
-    assert!(source.contains("pub label:Option<rt::JsonValue>"));
+    assert!(source.contains("pub field_type:keyword_bool"));
+    assert!(source.contains("pub label:keyword_bool"));
     assert!(source.contains("pub struct keyword_product"));
     assert!(source.contains("pub struct EffectInput"));
     assert!(source.contains("pub struct EffectOutcome0"));
@@ -2283,22 +2283,22 @@ fn main() {
     let generation = initialize_from_bytes(include_bytes!("../graph.json.gz")).unwrap();
     let context = initialize(&generation).unwrap();
     let reference = &graph(&generation).nodes.iter().find(|node| node.reference.definition_name.as_ref() == "keyword_product").unwrap().reference;
-    let value = keyword_product { field_type: Some(rt::JsonValue::Bool(true)), label: Some(rt::JsonValue::Bool(false)) };
+    let value = keyword_product { field_type: keyword_bool(true), label: keyword_bool(false) };
     let wire = value.write_wire(&context).unwrap();
     assert_eq!(rt::encode_json(&wire).unwrap(), r#"{"type":true,"label":false}"#);
     assert_eq!(read_checked::<keyword_product>(&context, wire).unwrap(), value);
     assert!(decode::<keyword_product>(&context, reference, "{}").is_err());
     let defaulted = decode_with_defaults::<keyword_product>(&context, reference, "{}").unwrap();
-    assert_eq!(defaulted.value().field_type, Some(rt::JsonValue::Bool(false)));
-    assert_eq!(defaulted.value().label, Some(rt::JsonValue::Bool(false)));
+    assert_eq!(defaulted.value().field_type, keyword_bool(false));
+    assert_eq!(defaulted.value().label, keyword_bool(false));
     assert_eq!(defaulted.applications().len(), 2);
     assert_eq!(defaulted.encode().unwrap(), r#"{"type":false,"label":false}"#);
     let explicit = decode_with_defaults::<keyword_product>(&context, reference, r#"{"type":true,"label":false}"#).unwrap();
     assert_eq!(explicit.value(), &value);
     assert!(explicit.applications().is_empty());
-    let input = EffectInput { field_type: Some(rt::JsonValue::Bool(true)), label: None };
+    let input = EffectInput { field_type: keyword_bool(true), label: keyword_bool(false) };
     let output = EffectOutcome0 { field_type: input.field_type, label: input.label };
-    assert_eq!(output.field_type, Some(rt::JsonValue::Bool(true)));
+    assert_eq!(output.field_type, keyword_bool(true));
 }
 "##,
     );
@@ -2345,10 +2345,10 @@ fn accepted_rust_2021_keyword_fields_and_nonkeywords_compile() {
             candidate
         };
         assert!(
-            source.contains(&format!("pub {native}:Option<rt::JsonValue>")),
+            source.contains(&format!("pub {native}:keyword_bool")),
             "{field}"
         );
-        members.push_str(&format!("{native}:Some(rt::JsonValue::Bool(false)),"));
+        members.push_str(&format!("{native}:keyword_bool(false),"));
         expected.push_str(&format!("({field:?}.into(),rt::JsonValue::Bool(false)),"));
     }
     let prefixed = assemble_signature_generation(
@@ -2358,9 +2358,9 @@ fn accepted_rust_2021_keyword_fields_and_nonkeywords_compile() {
     )
     .unwrap();
     let prefixed = render_admitted(&prefixed).primary_source;
-    assert!(prefixed.contains("pub field_type:Option<rt::JsonValue>"));
+    assert!(prefixed.contains("pub field_type:keyword_bool"));
     assert!(!prefixed.contains("pub field_field_type:"));
-    source.push_str(&format!("\nmod prefixed_control {{ {prefixed} pub fn exercise() {{let _ = keyword_product {{field_type:None}};}} }}\n"));
+    source.push_str(&format!("\nmod prefixed_control {{ {prefixed} pub fn exercise() {{let _ = keyword_product {{field_type:keyword_bool(false)}};}} }}\n"));
     let runner = format!(
         "fn read_checked<T:WireValue>(cx:&Context<'_>,value:rt::JsonValue)->Result<T,rt::RuntimeFailure>{{cx.checked_for::<T>(value).and_then(|value|T::read_wire(cx,value))}}fn main() {{let generation=initialize_from_bytes(include_bytes!(\"../graph.json.gz\")).unwrap();let context=initialize(&generation).unwrap();\
          let value=keyword_product{{{members}}};let wire=value.write_wire(&context).unwrap();\

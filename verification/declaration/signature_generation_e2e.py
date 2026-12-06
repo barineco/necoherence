@@ -43,9 +43,9 @@ fn example_binding(mode: u8, encodes: Arc<AtomicUsize>, decodes: Arc<AtomicUsize
   },
   prepare: Arc::new(move |_| {
    let result = if mode == 0 {
-    declaration::ExampleOperationResult::Outcome1(declaration::ExampleOperationOutcome1 { reason: Some(rt::JsonValue::Null) })
+    declaration::ExampleOperationResult::Outcome1(declaration::ExampleOperationOutcome1 { reason: declaration::unit })
    } else {
-    declaration::ExampleOperationResult::Outcome0(declaration::ExampleOperationOutcome0 { output: Some(rt::JsonValue::Bool(true)) })
+    declaration::ExampleOperationResult::Outcome0(declaration::ExampleOperationOutcome0 { output: declaration::truth(true) })
    };
    let outcome = if mode == 2 { "refused" } else { result.outcome_id() };
    Ok(execution::BindingPreparedCall::Completed(OutcomeId(outcome.into()), result))
@@ -94,11 +94,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
  assert!(annotation.value == necoherence::semantic_types::JsonValue::Str("generated group description".into()));
  let encodes = Arc::new(AtomicUsize::new(0));
  let decodes = Arc::new(AtomicUsize::new(0));
- let execution::BindingPreparedCall::Completed(outcome, _) = declaration::exampleoperation_prepare(example_binding(0, encodes.clone(), decodes.clone()), declaration::ExampleOperationInput { input: Some(rt::JsonValue::Bool(true)) }).map_err(|failure| format!("{failure:?}"))? else { return Err("external completion started an effect".into()) };
+ let execution::BindingPreparedCall::Completed(outcome, _) = declaration::exampleoperation_prepare(example_binding(0, encodes.clone(), decodes.clone()), declaration::ExampleOperationInput { input: declaration::truth(true) }).map_err(|failure| format!("{failure:?}"))? else { return Err("external completion started an effect".into()) };
  assert!(outcome.0 == "refused");
- let success_rejected = declaration::exampleoperation_prepare(example_binding(1, encodes.clone(), decodes.clone()), declaration::ExampleOperationInput { input: Some(rt::JsonValue::Bool(false)) }).is_err();
+ let success_rejected = declaration::exampleoperation_prepare(example_binding(1, encodes.clone(), decodes.clone()), declaration::ExampleOperationInput { input: declaration::truth(false) }).is_err();
  assert!(success_rejected);
- let mismatch_rejected = declaration::exampleoperation_prepare(example_binding(2, encodes.clone(), decodes.clone()), declaration::ExampleOperationInput { input: Some(rt::JsonValue::Bool(false)) }).is_err();
+ let mismatch_rejected = declaration::exampleoperation_prepare(example_binding(2, encodes.clone(), decodes.clone()), declaration::ExampleOperationInput { input: declaration::truth(false) }).is_err();
  assert!(mismatch_rejected);
  assert!((encodes.load(Ordering::SeqCst), decodes.load(Ordering::SeqCst)) == (0, 0));
 

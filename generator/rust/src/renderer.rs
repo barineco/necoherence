@@ -363,11 +363,11 @@ pub(crate) fn render_generation(
                 .map_err(|failure| RenderFailure::Admission(Box::new(failure)))?,
         )?;
     }
-    let mut output = render_declarations_for_public_roots(
-        &checked_library,
+    let table = crate::skeleton::build_skeleton_table_for_public_roots(
+        checked_library.library(),
         scope.materialized_public_types.clone(),
-        true,
     )?;
+    let mut output = render_declarations_with_table(&checked_library, &table, true)?;
     render_generation_metadata(
         &mut output,
         input,
@@ -376,7 +376,7 @@ pub(crate) fn render_generation(
         graph_asset_name,
         graph_asset_sha256,
     )?;
-    render_operations(&mut output, input, scope);
+    render_operations(&mut output, input, scope, &table)?;
     if checked.composition().is_some() {
         composition::render(&mut output, checked)?;
     }
@@ -523,16 +523,276 @@ fn unique_identifier(used: &mut std::collections::HashSet<String>, base: String)
     }
 }
 
-fn render_port_record(output: &mut String, record_name: &str, ports: &[SignaturePort]) {
+enum ProjectedType {
+    PublicNamed { rust_type: String },
+    AnonComposite { rust_type: String },
+    Boolean,
+    Integer { domain: Option<String> },
+    Decimal,
+    String { wrapper: Option<String> },
+    Bytes,
+    Unit,
+    Unknown,
+    Sealed { tag: String },
+    Array { nullable: bool, item: Box<ProjectedType> },
+}
+
+impl ProjectedType {
+    fn rust_type(&self) -> String {
+        match self {
+            Self::PublicNamed { rust_type } | Self::AnonComposite { rust_type } => {
+                rust_type.clone()
+            }
+            Self::Boolean => "bool".to_owned(),
+            Self::Integer { .. } => "rt::BigInt".to_owned(),
+            Self::Decimal | Self::String { .. } => "String".to_owned(),
+            Self::Bytes => "rt::Bytes".to_owned(),
+            Self::Unit => "()".to_owned(),
+            Self::Unknown | Self::Sealed { .. } => "rt::JsonValue".to_owned(),
+            Self::Array { nullable, item } => {
+                let inner = item.rust_type();
+                if *nullable {
+                    format!("Vec<rt::Nullable<{inner}>>")
+                } else {
+                    format!("Vec<{inner}>")
+                }
+            }
+        }
+    }
+
+    fn read_expr(&self, val: &str) -> String {
+        match self {
+            Self::PublicNamed { rust_type } => {
+                format!("<{rust_type} as WireValue>::read_wire(cx,Checked({val}))")
+            }
+            Self::AnonComposite { rust_type } => {
+                format!("{rust_type}::_read_wire_internal(cx,{val})")
+            }
+            Self::Boolean => format!("_skel_read_bool({val})"),
+            Self::Integer { domain } => {
+                format!("_skel_read_int(cx,{:?},{val})", domain.as_deref())
+            }
+            Self::Decimal => format!("_skel_read_dec({val})"),
+            Self::String { wrapper } => {
+                format!("_skel_read_str(cx,{:?},{val})", wrapper.as_deref())
+            }
+            Self::Bytes => format!("rt::bytes_decode(cx.profile,{val})"),
+            Self::Unit => format!("_skel_read_unit({val})"),
+            Self::Unknown | Self::Sealed { .. } => format!("Ok({val})"),
+            Self::Array { nullable, item } => {
+                if *nullable {
+                    format!(
+                        "_skel_read_array_with({val},|v|_skel_read_nullable(v,|v|{}))",
+                        item.read_expr("v")
+                    )
+                } else {
+                    format!("_skel_read_array_with({val},|v|{})", item.read_expr("v"))
+                }
+            }
+        }
+    }
+
+    fn write_expr(&self, val: &str) -> String {
+        match self {
+            Self::PublicNamed { .. } => format!("WireValue::write_wire({val},cx)"),
+            Self::AnonComposite { rust_type } => {
+                format!("{rust_type}::_write_wire_internal({val},cx)")
+            }
+            Self::Boolean => format!("Ok(rt::JsonValue::Bool(*({val})))"),
+            Self::Integer { domain } => {
+                format!("rt::integer_encode(cx.profile,{:?},{val})", domain.as_deref())
+            }
+            Self::Decimal => format!("Ok(rt::JsonValue::Dec(({val}).clone()))"),
+            Self::String { wrapper } => {
+                format!("_skel_write_str(cx,{:?},{val})", wrapper.as_deref())
+            }
+            Self::Bytes => format!("rt::bytes_encode(cx.profile,{val})"),
+            Self::Unit => format!("{{let _={val};Ok(rt::JsonValue::Null)}}"),
+            Self::Unknown => format!("Ok(({val}).clone())"),
+            Self::Sealed { tag } => {
+                format!("_skel_write_tagged(cx,{tag:?},({val}).clone())")
+            }
+            Self::Array { nullable, item } => {
+                if *nullable {
+                    format!(
+                        "_skel_write_array_with({val},|v|_skel_write_nullable(v,|v|{}))",
+                        item.write_expr("v")
+                    )
+                } else {
+                    format!("_skel_write_array_with({val},|v|{})", item.write_expr("v"))
+                }
+            }
+        }
+    }
+
+    fn slot_type(&self, required: bool, nullable: bool, boxed: bool) -> String {
+        let base = self.rust_type();
+        let boxed_ty = if boxed {
+            format!("Box<{base}>")
+        } else {
+            base
+        };
+        let nullable_ty = if nullable {
+            format!("rt::Nullable<{boxed_ty}>")
+        } else {
+            boxed_ty
+        };
+        if required {
+            nullable_ty
+        } else {
+            format!("Option<{nullable_ty}>")
+        }
+    }
+
+    fn slot_read_expr(&self, slot_expr: &str, required: bool, nullable: bool, boxed: bool) -> String {
+        let item_read = if boxed {
+            format!("{}.map(Box::new)", self.read_expr("v"))
+        } else {
+            self.read_expr("v")
+        };
+        let inner_read = if nullable {
+            format!("_skel_read_nullable(v,|v|{item_read})")
+        } else {
+            item_read
+        };
+        if required {
+            format!("_skel_read_required({slot_expr},|v|{inner_read})")
+        } else {
+            format!("_skel_read_optional({slot_expr},|v|{inner_read})")
+        }
+    }
+
+    fn slot_write_expr(
+        &self,
+        field_expr: &str,
+        required: bool,
+        nullable: bool,
+        boxed: bool,
+    ) -> String {
+        let val_arg = if boxed { "v.as_ref()" } else { "v" };
+        match (required, nullable) {
+            (true, false) => {
+                let direct = if boxed {
+                    format!("{field_expr}.as_ref()")
+                } else {
+                    format!("&{field_expr}")
+                };
+                format!("{}.map(Some)", self.write_expr(&direct))
+            }
+            (true, true) => {
+                format!(
+                    "_skel_write_nullable(&{field_expr},|v|{}).map(Some)",
+                    self.write_expr(val_arg)
+                )
+            }
+            (false, false) => {
+                format!(
+                    "_skel_write_optional(&{field_expr},|v|{})",
+                    self.write_expr(val_arg)
+                )
+            }
+            (false, true) => {
+                format!(
+                    "_skel_write_optional(&{field_expr},|v|_skel_write_nullable(v,|v|{}))",
+                    self.write_expr(val_arg)
+                )
+            }
+        }
+    }
+}
+
+fn resolve_raw_type<'a>(
+    raw_id: &'a str,
+    table: &'a crate::skeleton::SkeletonTable,
+    node_by_id: &std::collections::HashMap<&'a str, &'a necoherence::type_signatures::TypeNodeInput>,
+    type_prefix: &str,
+    visiting: &mut std::collections::HashSet<&'a str>,
+) -> Result<ProjectedType, RenderFailure> {
+    if table.surface.is_public(raw_id) {
+        return Ok(ProjectedType::PublicNamed {
+            rust_type: format!("{type_prefix}{}", name(raw_id)),
+        });
+    }
+    let resolved = table.surface.resolve_alias(raw_id);
+    if table.surface.is_public(resolved) {
+        return Ok(ProjectedType::PublicNamed {
+            rust_type: format!("{type_prefix}{}", name(resolved)),
+        });
+    }
+    if table.surface.is_non_alias_anon_composite(resolved) {
+        return Ok(ProjectedType::AnonComposite {
+            rust_type: format!("{type_prefix}{}", name(resolved)),
+        });
+    }
+    if !visiting.insert(resolved) {
+        return Err(RenderFailure::InvalidCheckedPlan(format!(
+            "cyclic inline expansion on {resolved}"
+        )));
+    }
+    let node = node_by_id
+        .get(resolved)
+        .copied()
+        .ok_or_else(|| RenderFailure::UndefinedType(resolved.to_owned()))?;
+    let projected = match &node.shape {
+        Shape::Boolean(_) => ProjectedType::Boolean,
+        Shape::Integer(spec) => ProjectedType::Integer {
+            domain: spec.domain.clone(),
+        },
+        Shape::Decimal(_) => ProjectedType::Decimal,
+        Shape::String(spec) => ProjectedType::String {
+            wrapper: spec.wrapper.clone(),
+        },
+        Shape::Bytes(_) | Shape::RawBody { .. } => ProjectedType::Bytes,
+        Shape::Unit => ProjectedType::Unit,
+        Shape::Unknown(_) => ProjectedType::Unknown,
+        Shape::Sealed { tag, .. } => ProjectedType::Sealed { tag: tag.clone() },
+        Shape::Array(spec) => {
+            let item = resolve_raw_type(&spec.item.type_id, table, node_by_id, type_prefix, visiting)?;
+            ProjectedType::Array {
+                nullable: spec.item.nullable,
+                item: Box::new(item),
+            }
+        }
+        Shape::Opaque { .. } | Shape::Never | Shape::Product(_) | Shape::TaggedUnion(_) => {
+            visiting.remove(resolved);
+            return Err(RenderFailure::UndefinedType(node.id.clone()));
+        }
+        Shape::Alias { .. } => {
+            visiting.remove(resolved);
+            return Err(RenderFailure::InvalidCheckedPlan(format!(
+                "unresolved alias {resolved}"
+            )));
+        }
+    };
+    visiting.remove(resolved);
+    Ok(projected)
+}
+
+fn render_port_record(
+    output: &mut String,
+    record_name: &str,
+    ports: &[SignaturePort],
+    table: &crate::skeleton::SkeletonTable,
+    node_by_id: &std::collections::HashMap<&str, &necoherence::type_signatures::TypeNodeInput>,
+) -> Result<(), RenderFailure> {
     output.push_str(&format!(
         "#[derive(Debug,Clone,PartialEq)] pub struct {record_name} {{"
     ));
     let mut used = std::collections::HashSet::new();
     for port in ports {
         let native = unique_identifier(&mut used, field_name(&port.id));
-        output.push_str(&format!("pub {native}:Option<rt::JsonValue>,"));
+        let projected = resolve_raw_type(
+            &port.contract.type_id,
+            table,
+            node_by_id,
+            "super::",
+            &mut std::collections::HashSet::new(),
+        )?;
+        let slot_ty = projected.slot_type(port.contract.required, port.contract.nullable, false);
+        output.push_str(&format!("pub {native}:{slot_ty},"));
     }
     output.push_str("}\n");
+    Ok(())
 }
 fn operation_completion_predicate(operation: &OperationContract) -> String {
     operation
@@ -551,7 +811,15 @@ fn render_operations(
     output: &mut String,
     input: &SignatureGenerationInput,
     scope: &crate::materialization::MaterializationScope,
-) {
+    table: &crate::skeleton::SkeletonTable,
+) -> Result<(), RenderFailure> {
+    let node_by_id: std::collections::HashMap<&str, &necoherence::type_signatures::TypeNodeInput> =
+        input
+            .signatures
+            .nodes
+            .iter()
+            .map(|node| (node.id.as_str(), node))
+            .collect();
     output.push_str("pub mod signature_operations {\nuse super::*;\n");
     for definition in &input.signatures.definitions {
         if !scope.is_definition_materialized(&definition.id) {
@@ -561,13 +829,21 @@ fn render_operations(
             continue;
         };
         let type_name = pascal(&definition.wire_identity);
-        render_port_record(output, &format!("{type_name}Input"), &operation.inputs);
+        render_port_record(
+            output,
+            &format!("{type_name}Input"),
+            &operation.inputs,
+            table,
+            &node_by_id,
+        )?;
         for (index, outcome) in operation.outcomes.iter().enumerate() {
             render_port_record(
                 output,
                 &format!("{type_name}Outcome{index}"),
                 &outcome.value_ports,
-            );
+                table,
+                &node_by_id,
+            )?;
         }
         output.push_str(&format!(
             "#[derive(Debug,Clone,PartialEq)] pub enum {type_name}Result {{"
@@ -599,6 +875,7 @@ fn render_operations(
         }
     }
     output.push_str("}\npub use signature_operations::*;\n");
+    Ok(())
 }
 
 pub fn render_checked(checked: &CheckedLibrary) -> Result<String, RenderFailure> {
@@ -625,13 +902,302 @@ fn render_rust_skeleton_helpers(output: &mut String) {
 #[allow(dead_code)] fn _skel_read_dec(mut value:rt::JsonValue)->Result<String,rt::RuntimeFailure>{match value{rt::JsonValue::Dec(ref mut v)=>Ok(std::mem::take(v)),_=>Err(rt::representation(\"decimal\"))}}
 #[allow(dead_code)] fn _skel_write_str(cx:&Context<'_>,wrapper:Option<&str>,value:&str)->Result<rt::JsonValue,rt::RuntimeFailure>{match wrapper{Some(name)=>rt::wrap_encode(cx.profile,name,value.to_owned()),None=>Ok(rt::JsonValue::Str(value.to_owned()))}}
 #[allow(dead_code)] fn _skel_read_str(cx:&Context<'_>,wrapper:Option<&str>,mut value:rt::JsonValue)->Result<String,rt::RuntimeFailure>{match wrapper{Some(name)=>rt::wrap_decode(cx.profile,name,value),None=>match value{rt::JsonValue::Str(ref mut v)=>Ok(std::mem::take(v)),_=>Err(rt::representation(\"string\"))}}}
-#[allow(dead_code)] fn _skel_read_array(mut value:rt::JsonValue)->Result<Vec<rt::JsonValue>,rt::RuntimeFailure>{match value{rt::JsonValue::Arr(ref mut v)=>Ok(std::mem::take(v)),_=>Err(rt::representation(\"array\"))}}
-#[allow(dead_code)] fn _skel_write_product(fields:&[(&str,Option<&rt::JsonValue>)],extras:Option<&[(String,rt::JsonValue)]>)->Result<rt::JsonValue,rt::RuntimeFailure>{let mut members=Vec::new();if let Some(extra)=extras{members.extend(extra.iter().cloned());}for (key,slot) in fields{if let Some(val)=slot{members.push(((*key).into(),(*val).clone()));}}Ok(rt::JsonValue::Obj(members))}
+#[allow(dead_code)] fn _skel_read_array_with<T,F:FnMut(rt::JsonValue)->Result<T,rt::RuntimeFailure>>(mut value:rt::JsonValue,mut f:F)->Result<Vec<T>,rt::RuntimeFailure>{match value{rt::JsonValue::Arr(ref mut items)=>{let mut out=Vec::with_capacity(items.len());for item in std::mem::take(items){out.push(f(item)?);}Ok(out)},_=>Err(rt::representation(\"array\"))}}
+#[allow(dead_code)] fn _skel_write_array_with<T,F:FnMut(&T)->Result<rt::JsonValue,rt::RuntimeFailure>>(items:&[T],mut f:F)->Result<rt::JsonValue,rt::RuntimeFailure>{let mut out=Vec::with_capacity(items.len());for item in items{out.push(f(item)?);}Ok(rt::JsonValue::Arr(out))}
+#[allow(dead_code)] fn _skel_read_nullable<T,F:FnOnce(rt::JsonValue)->Result<T,rt::RuntimeFailure>>(value:rt::JsonValue,f:F)->Result<rt::Nullable<T>,rt::RuntimeFailure>{match value{rt::JsonValue::Null=>Ok(rt::Nullable::Null),other=>f(other).map(rt::Nullable::Value)}}
+#[allow(dead_code)] fn _skel_write_nullable<T,F:FnOnce(&T)->Result<rt::JsonValue,rt::RuntimeFailure>>(value:&rt::Nullable<T>,f:F)->Result<rt::JsonValue,rt::RuntimeFailure>{match value{rt::Nullable::Null=>Ok(rt::JsonValue::Null),rt::Nullable::Value(inner)=>f(inner)}}
+#[allow(dead_code)] fn _skel_read_required<T,F:FnOnce(rt::JsonValue)->Result<T,rt::RuntimeFailure>>(slot:Option<rt::JsonValue>,f:F)->Result<T,rt::RuntimeFailure>{match slot{Some(v)=>f(v),None=>Err(rt::representation(\"missing required field\"))}}
+#[allow(dead_code)] fn _skel_read_optional<T,F:FnOnce(rt::JsonValue)->Result<T,rt::RuntimeFailure>>(slot:Option<rt::JsonValue>,f:F)->Result<Option<T>,rt::RuntimeFailure>{match slot{Some(v)=>f(v).map(Some),None=>Ok(None)}}
+#[allow(dead_code)] fn _skel_write_optional<T,F:FnOnce(&T)->Result<rt::JsonValue,rt::RuntimeFailure>>(value:&Option<T>,f:F)->Result<Option<rt::JsonValue>,rt::RuntimeFailure>{match value{Some(v)=>f(v).map(Some),None=>Ok(None)}}
+#[allow(dead_code)] fn _skel_write_product(fields:Vec<(&str,Option<rt::JsonValue>)>,extras:Option<&[(String,rt::JsonValue)]>)->Result<rt::JsonValue,rt::RuntimeFailure>{let mut members=Vec::new();if let Some(extra)=extras{members.extend(extra.iter().cloned());}for (key,slot) in fields{if let Some(val)=slot{members.push((key.into(),val));}}Ok(rt::JsonValue::Obj(members))}
 #[allow(dead_code)] fn _skel_read_product(value:rt::JsonValue,keys:&[&str],allow_extras:bool,tag_key:Option<&str>)->Result<(Vec<Option<rt::JsonValue>>,Vec<(String,rt::JsonValue)>),rt::RuntimeFailure>{let mut members=rt::object(value)?;let mut slots=Vec::with_capacity(keys.len());for key in keys{let found=match members.iter().position(|member|member.0==*key){Some(pos)=>Some(members.remove(pos).1),None=>None};slots.push(found);}if !allow_extras{if let Some(tag)=tag_key{if !keys.contains(&tag){members.retain(|member|member.0!=tag);}}if !members.is_empty(){return Err(rt::representation(\"unexpected member\"));}}Ok((slots,members))}
 #[allow(dead_code)] fn _skel_write_tagged(cx:&Context<'_>,tag:&str,value:rt::JsonValue)->Result<rt::JsonValue,rt::RuntimeFailure>{rt::with_member(&cx.profile.tag.as_ref().ok_or_else(||rt::representation(\"tag model\"))?.key,tag,value)}
 #[allow(dead_code)] fn _skel_select_branch(cx:&Context<'_>,branches:&[(necoherence::semantic_types::BranchSelector,&str)],value:&rt::JsonValue)->Result<usize,rt::RuntimeFailure>{for (pos,(selector,wire_tag)) in branches.iter().enumerate(){if rt::branch_selector_matches(cx.prepared().metadata(),selector,wire_tag,value){return Ok(pos);}}Err(rt::representation(\"union branch\"))}
 ",
     );
+}
+
+#[derive(Clone, Copy)]
+enum CompositeEmitMode {
+    Public { index: usize },
+    Internal,
+}
+
+fn emit_composite_impl(
+    output: &mut String,
+    type_name: &str,
+    mode: CompositeEmitMode,
+    write_body: &str,
+    read_body: &str,
+    emit_read_index: bool,
+) {
+    match mode {
+        CompositeEmitMode::Public { index } => {
+            output.push_str(&format!(
+                "impl WireValue for {type_name} {{ fn write_wire(&self,cx:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{let _=cx;{write_body}}} fn read_wire(cx:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{let _=cx;let value=value.into_value();{read_body}}}"
+            ));
+            if emit_read_index {
+                output.push_str(&format!(" fn read_index()->Option<usize>{{Some({index})}}"));
+            }
+            output.push_str(" }\n");
+        }
+        CompositeEmitMode::Internal => {
+            output.push_str(&format!(
+                "impl {type_name} {{ #[allow(dead_code)] fn _write_wire_internal(&self,cx:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{let _=cx;{write_body}}} #[allow(dead_code)] fn _read_wire_internal(cx:&Context<'_>,value:rt::JsonValue)->Result<Self,rt::RuntimeFailure>{{let _=cx;{read_body}}} }}\n"
+            ));
+        }
+    }
+}
+
+struct RustRenderContext<'a> {
+    table: &'a crate::skeleton::SkeletonTable,
+    node_by_id:
+        std::collections::HashMap<&'a str, &'a necoherence::type_signatures::TypeNodeInput>,
+    tag_key: Option<&'a str>,
+}
+
+fn render_composite_node(
+    output: &mut String,
+    parent_raw_id: &str,
+    type_name: &str,
+    effective_node: &necoherence::type_signatures::TypeNodeInput,
+    ctx: &RustRenderContext<'_>,
+    mode: CompositeEmitMode,
+) -> Result<(), RenderFailure> {
+    let table = ctx.table;
+    let node_by_id = &ctx.node_by_id;
+    let tag_key = ctx.tag_key;
+    match &effective_node.shape {
+        Shape::Product(spec) => {
+            let allow_extras = !matches!(
+                spec.extras,
+                necoherence::type_signatures::SignatureExtraMembers::Reject
+            );
+            let mut used_fields = std::collections::HashSet::new();
+            if allow_extras {
+                used_fields.insert("extras".to_owned());
+            }
+            let field_names: Vec<String> = spec
+                .fields
+                .iter()
+                .map(|field| {
+                    unique_identifier(
+                        &mut used_fields,
+                        product_field_name(&field.wire_name, allow_extras),
+                    )
+                })
+                .collect();
+            let wire_keys: Vec<String> = spec
+                .fields
+                .iter()
+                .map(|field| format!("{:?}", field.wire_name))
+                .collect();
+            output.push_str(&format!(
+                "#[derive(Debug,Clone,PartialEq)] pub struct {type_name} {{"
+            ));
+            let mut write_pairs = Vec::with_capacity(spec.fields.len());
+            let mut read_fields = Vec::with_capacity(spec.fields.len());
+            for (field, native) in spec.fields.iter().zip(&field_names) {
+                let boxed = table.needs_box(parent_raw_id, &field.slot.type_id);
+                let projected = resolve_raw_type(
+                    &field.slot.type_id,
+                    table,
+                    node_by_id,
+                    "",
+                    &mut std::collections::HashSet::new(),
+                )?;
+                let slot_ty =
+                    projected.slot_type(field.slot.required, field.slot.nullable, boxed);
+                output.push_str(&format!("pub {native}:{slot_ty},"));
+                let write_expr = projected.slot_write_expr(
+                    &format!("self.{native}"),
+                    field.slot.required,
+                    field.slot.nullable,
+                    boxed,
+                );
+                write_pairs.push(format!("({:?},{write_expr}?)", field.wire_name));
+                let read_expr = projected.slot_read_expr(
+                    "iter.next().flatten()",
+                    field.slot.required,
+                    field.slot.nullable,
+                    boxed,
+                );
+                read_fields.push(format!("{native}:{read_expr}?,"));
+            }
+            if allow_extras {
+                output.push_str("pub extras:Vec<(String,rt::JsonValue)>");
+            }
+            output.push_str("}\n");
+            let extras_arg = if allow_extras {
+                "Some(self.extras.as_slice())"
+            } else {
+                "None"
+            };
+            let write_body = format!(
+                "_skel_write_product(vec![{}],{extras_arg})",
+                write_pairs.join(",")
+            );
+            let members_binding = if allow_extras { "members" } else { "_members" };
+            let slots_binding = if spec.fields.is_empty() {
+                "_slots"
+            } else {
+                "slots"
+            };
+            let mut read_body = format!(
+                "let ({slots_binding},{members_binding})=_skel_read_product(value,&[{}],{allow_extras},{tag_key:?})?;",
+                wire_keys.join(",")
+            );
+            if !spec.fields.is_empty() {
+                read_body.push_str("let mut iter=slots.into_iter();");
+            }
+            read_body.push_str("Ok(Self{");
+            for field_init in read_fields {
+                read_body.push_str(&field_init);
+            }
+            if allow_extras {
+                read_body.push_str("extras:members,");
+            }
+            read_body.push_str("})");
+            emit_composite_impl(output, type_name, mode, &write_body, &read_body, true);
+        }
+        Shape::Array(spec) => {
+            let item = resolve_raw_type(
+                &spec.item.type_id,
+                table,
+                node_by_id,
+                "",
+                &mut std::collections::HashSet::new(),
+            )?;
+            let item_ty = item.rust_type();
+            let elem_ty = if spec.item.nullable {
+                format!("rt::Nullable<{item_ty}>")
+            } else {
+                item_ty
+            };
+            output.push_str(&format!(
+                "#[derive(Debug,Clone,PartialEq)] pub struct {type_name}(pub Vec<{elem_ty}>);\n"
+            ));
+            let write_body = if spec.item.nullable {
+                format!(
+                    "_skel_write_array_with(&self.0,|v|_skel_write_nullable(v,|v|{}))",
+                    item.write_expr("v")
+                )
+            } else {
+                format!("_skel_write_array_with(&self.0,|v|{})", item.write_expr("v"))
+            };
+            let read_body = if spec.item.nullable {
+                format!(
+                    "_skel_read_array_with(value,|v|_skel_read_nullable(v,|v|{})).map(Self)",
+                    item.read_expr("v")
+                )
+            } else {
+                format!(
+                    "_skel_read_array_with(value,|v|{}).map(Self)",
+                    item.read_expr("v")
+                )
+            };
+            emit_composite_impl(output, type_name, mode, &write_body, &read_body, true);
+        }
+        Shape::TaggedUnion(spec) => {
+            let mut used_variants = std::collections::HashSet::new();
+            let variant_names: Vec<String> = spec
+                .branches
+                .iter()
+                .map(|branch| unique_identifier(&mut used_variants, name(&branch.wire_tag)))
+                .collect();
+            output.push_str(&format!(
+                "#[derive(Debug,Clone,PartialEq)] pub enum {type_name} {{"
+            ));
+            let mut write_arms = Vec::with_capacity(spec.branches.len());
+            let mut read_arms = Vec::with_capacity(spec.branches.len());
+            for (pos, (branch, variant)) in
+                spec.branches.iter().zip(&variant_names).enumerate()
+            {
+                let boxed = table.needs_box(parent_raw_id, &branch.target);
+                let projected = resolve_raw_type(
+                    &branch.target,
+                    table,
+                    node_by_id,
+                    "",
+                    &mut std::collections::HashSet::new(),
+                )?;
+                let payload_ty = if boxed {
+                    format!("Box<{}>", projected.rust_type())
+                } else {
+                    projected.rust_type()
+                };
+                output.push_str(&format!("{variant}({payload_ty}),"));
+                let val_arg = if boxed { "value.as_ref()" } else { "value" };
+                let raw_expr = projected.write_expr(val_arg);
+                if branch.selector == BranchSelector::InternalTag {
+                    write_arms.push(format!(
+                        "Self::{variant}(value)=>_skel_write_tagged(cx,{:?},{raw_expr}?),",
+                        branch.wire_tag
+                    ));
+                } else {
+                    write_arms.push(format!("Self::{variant}(value)=>{raw_expr},"));
+                }
+                let read_expr = projected.read_expr("value");
+                if boxed {
+                    read_arms.push(format!(
+                        "{pos}=>Ok(Self::{variant}(Box::new({read_expr}?))),",
+                    ));
+                } else {
+                    read_arms.push(format!("{pos}=>Ok(Self::{variant}({read_expr}?)),"));
+                }
+            }
+            output.push_str("}\n");
+            if spec.branches.is_empty() {
+                emit_composite_impl(
+                    output,
+                    type_name,
+                    mode,
+                    "match *self{}",
+                    "let _=value;Err(rt::representation(\"union branch\"))",
+                    true,
+                );
+            } else {
+                let write_body = format!("match self{{{}}}", write_arms.join(""));
+                let branch_entries: Vec<String> = spec
+                    .branches
+                    .iter()
+                    .map(|branch| {
+                        format!(
+                            "({},{:?})",
+                            selector_code(&branch.selector),
+                            branch.wire_tag
+                        )
+                    })
+                    .collect();
+                let read_body = format!(
+                    "match _skel_select_branch(cx,&[{}],&value)?{{{}_=>Err(rt::representation(\"union branch\"))}}",
+                    branch_entries.join(","),
+                    read_arms.join("")
+                );
+                emit_composite_impl(output, type_name, mode, &write_body, &read_body, true);
+            }
+        }
+        Shape::Never => {
+            output.push_str(&format!(
+                "#[derive(Debug,Clone,PartialEq)] pub enum {type_name} {{}}\n"
+            ));
+            emit_composite_impl(
+                output,
+                type_name,
+                mode,
+                "match *self{}",
+                "let _=value;Err(rt::representation(\"never\"))",
+                false,
+            );
+        }
+        _ => {
+            return Err(RenderFailure::InvalidCheckedPlan(format!(
+                "non-composite node {} passed to composite renderer",
+                effective_node.id
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn render_declarations(
@@ -640,16 +1206,6 @@ fn render_declarations(
 ) -> Result<String, RenderFailure> {
     let table = crate::skeleton::build_skeleton_table(checked.library(), composition_ids)?;
     render_declarations_with_table(checked, &table, false)
-}
-
-fn render_declarations_for_public_roots(
-    checked: &CheckedLibrary,
-    public_nodes: std::collections::BTreeSet<String>,
-    exchange_mode: bool,
-) -> Result<String, RenderFailure> {
-    let table =
-        crate::skeleton::build_skeleton_table_for_public_roots(checked.library(), public_nodes)?;
-    render_declarations_with_table(checked, &table, exchange_mode)
 }
 
 fn render_declarations_with_table(
@@ -735,13 +1291,16 @@ fn render_declarations_with_table(
         .tag
         .as_ref()
         .map(|model| model.key.as_str());
-    let node_by_id: std::collections::HashMap<&str, &necoherence::type_signatures::TypeNodeInput> =
-        checked
+    let ctx = RustRenderContext {
+        table,
+        node_by_id: checked
             .library()
             .nodes
             .iter()
             .map(|node| (node.id.as_str(), node))
-            .collect();
+            .collect(),
+        tag_key,
+    };
     for (index, node) in public_nodes.iter().enumerate() {
         let type_name = name(&node.id);
         let resolved_id = table.surface.resolve_alias(&node.id);
@@ -758,7 +1317,8 @@ fn render_declarations_with_table(
         let skeleton = table
             .shape(meta.closed_skeleton)
             .ok_or_else(|| RenderFailure::InvalidCheckedPlan("missing closed skeleton".into()))?;
-        let effective_node = node_by_id
+        let effective_node = ctx
+            .node_by_id
             .get(resolved_id)
             .copied()
             .ok_or_else(|| RenderFailure::UndefinedType(resolved_id.to_owned()))?;
@@ -782,115 +1342,20 @@ fn render_declarations_with_table(
                 output.push_str(&format!("]}} }} impl WireValue for {type_name} {{ fn write_wire(&self,cx:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{_skel_write_str(cx,{wrapper_lit},&self.0)}} fn read_wire(cx:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{_skel_read_str(cx,{wrapper_lit},value.into_value()).map(Self)}} fn read_index()->Option<usize>{{Some({index})}} }}\n"));
             }
             crate::skeleton::SkeletonShape::Bytes => output.push_str(&format!("#[derive(Debug,Clone,PartialEq)] pub struct {type_name}(pub rt::Bytes); impl WireValue for {type_name} {{ fn write_wire(&self,cx:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{rt::bytes_encode(cx.profile,&self.0)}} fn read_wire(cx:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{rt::bytes_decode(cx.profile,value.into_value()).map(Self)}} fn read_index()->Option<usize>{{Some({index})}} }}\n")),
-            crate::skeleton::SkeletonShape::Product { extras, .. } => {
-                let allow_extras = extras.is_some();
-                let mut used_fields = std::collections::HashSet::new();
-                if allow_extras {
-                    used_fields.insert("extras".to_owned());
-                }
-                let field_names: Vec<String> = meta
-                    .fields
-                    .iter()
-                    .map(|(wire_name, _)| {
-                        unique_identifier(
-                            &mut used_fields,
-                            product_field_name(wire_name, allow_extras),
-                        )
-                    })
-                    .collect();
-                let wire_keys: Vec<String> = meta
-                    .fields
-                    .iter()
-                    .map(|(wire_name, _)| format!("{wire_name:?}"))
-                    .collect();
-                output.push_str(&format!(
-                    "#[derive(Debug,Clone,PartialEq)] pub struct {type_name} {{"
-                ));
-                for native in &field_names {
-                    output.push_str(&format!("pub {native}:Option<rt::JsonValue>,"));
-                }
-                if allow_extras {
-                    output.push_str("pub extras:Vec<(String,rt::JsonValue)>");
-                }
-                output.push_str("}\n");
-                let pairs: Vec<String> = meta
-                    .fields
-                    .iter()
-                    .zip(&field_names)
-                    .map(|((wire_name, _), native)| format!("({wire_name:?},self.{native}.as_ref())"))
-                    .collect();
-                let extras_arg = if allow_extras {
-                    "Some(self.extras.as_slice())"
-                } else {
-                    "None"
-                };
-                let members_binding = if allow_extras { "members" } else { "_members" };
-                output.push_str(&format!(
-                    "impl WireValue for {type_name} {{ fn write_wire(&self,_:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{_skel_write_product(&[{}],{extras_arg})}} fn read_wire(_cx:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{let (slots,{members_binding})=_skel_read_product(value.into_value(),&[{}],{allow_extras},{:?})?;let mut iter=slots.into_iter();Ok(Self{{",
-                    pairs.join(","),
-                    wire_keys.join(","),
-                    tag_key
-                ));
-                for native in &field_names {
-                    output.push_str(&format!("{native}:iter.next().flatten(),"));
-                }
-                if allow_extras {
-                    output.push_str("extras:members,");
-                }
-                output.push_str(&format!(
-                    "}})}} fn read_index()->Option<usize>{{Some({index})}} }}\n"
-                ));
-            }
-            crate::skeleton::SkeletonShape::Array { .. } => output.push_str(&format!("#[derive(Debug,Clone,PartialEq)] pub struct {type_name}(pub Vec<rt::JsonValue>); impl WireValue for {type_name} {{ fn write_wire(&self,_:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{Ok(rt::JsonValue::Arr(self.0.clone()))}} fn read_wire(_:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{_skel_read_array(value.into_value()).map(Self)}} fn read_index()->Option<usize>{{Some({index})}} }}\n")),
-            crate::skeleton::SkeletonShape::TaggedUnion { branches } => {
-                let mut used_variants = std::collections::HashSet::new();
-                let variant_names: Vec<String> = meta
-                    .branches
-                    .iter()
-                    .map(|(wire_tag, _, _)| unique_identifier(&mut used_variants, name(wire_tag)))
-                    .collect();
-                output.push_str(&format!(
-                    "#[derive(Debug,Clone,PartialEq)] pub enum {type_name} {{"
-                ));
-                for variant in &variant_names {
-                    output.push_str(&format!("{variant}(rt::JsonValue),"));
-                }
-                if branches.is_empty() {
-                    output.push_str(&format!("}} impl WireValue for {type_name} {{ fn write_wire(&self,_cx:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{match *self{{}}}} fn read_wire(_cx:&Context<'_>,_value:Checked)->Result<Self,rt::RuntimeFailure>{{Err(rt::representation(\"union branch\"))}} fn read_index()->Option<usize>{{Some({index})}} }}\n"));
-                } else {
-                    output.push_str(&format!("}} impl WireValue for {type_name} {{ fn write_wire(&self,cx:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{match self{{"));
-                    for ((skel_branch, (wire_tag, _, _)), variant) in
-                        branches.iter().zip(&meta.branches).zip(&variant_names)
-                    {
-                        if skel_branch.internal_tag {
-                            output.push_str(&format!(
-                                "Self::{variant}(value)=>_skel_write_tagged(cx,{wire_tag:?},value.clone()),"
-                            ));
-                        } else {
-                            output.push_str(&format!("Self::{variant}(value)=>Ok(value.clone()),"));
-                        }
-                    }
-                    let branch_entries: Vec<String> = meta
-                        .branches
-                        .iter()
-                        .map(|(wire_tag, selector, _)| {
-                            format!("({},{wire_tag:?})", selector_code(selector))
-                        })
-                        .collect();
-                    output.push_str(&format!(
-                        "}}}} fn read_wire(cx:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{let value=value.into_value();match _skel_select_branch(cx,&[{}],&value)?{{",
-                        branch_entries.join(",")
-                    ));
-                    for (pos, variant) in variant_names.iter().enumerate() {
-                        output.push_str(&format!("{pos}=>Ok(Self::{variant}(value)),"));
-                    }
-                    output.push_str(&format!(
-                        "_=>Err(rt::representation(\"union branch\"))}}}} fn read_index()->Option<usize>{{Some({index})}} }}\n"
-                    ));
-                }
+            crate::skeleton::SkeletonShape::Product { .. }
+            | crate::skeleton::SkeletonShape::Array { .. }
+            | crate::skeleton::SkeletonShape::TaggedUnion { .. }
+            | crate::skeleton::SkeletonShape::Never => {
+                render_composite_node(
+                    &mut output,
+                    &node.id,
+                    &type_name,
+                    effective_node,
+                    &ctx,
+                    CompositeEmitMode::Public { index },
+                )?;
             }
             crate::skeleton::SkeletonShape::Sealed { tag, .. } => output.push_str(&format!("#[derive(Debug,Clone,PartialEq)] pub struct {type_name}(pub rt::JsonValue); impl WireValue for {type_name} {{ fn write_wire(&self,cx:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{_skel_write_tagged(cx,{tag:?},self.0.clone())}} fn read_wire(_:&Context<'_>,value:Checked)->Result<Self,rt::RuntimeFailure>{{Ok(Self(value.into_value()))}} fn read_index()->Option<usize>{{Some({index})}} }}\n")),
-            crate::skeleton::SkeletonShape::Never => output.push_str(&format!("#[derive(Debug,Clone,PartialEq)] pub enum {type_name} {{}} impl WireValue for {type_name} {{ fn write_wire(&self,_:&Context<'_>)->Result<rt::JsonValue,rt::RuntimeFailure>{{match *self{{}}}} fn read_wire(_:&Context<'_>,_:Checked)->Result<Self,rt::RuntimeFailure>{{Err(rt::representation(\"never\"))}} }}\n")),
             crate::skeleton::SkeletonShape::Recursive(_) => {
                 return Err(RenderFailure::InvalidCheckedPlan(format!(
                     "open recursive skeleton on {}",
@@ -898,6 +1363,20 @@ fn render_declarations_with_table(
                 )))
             }
         }
+    }
+    for node in &checked.library().nodes {
+        if !table.surface.is_non_alias_anon_composite(&node.id) {
+            continue;
+        }
+        let type_name = name(&node.id);
+        render_composite_node(
+            &mut output,
+            &node.id,
+            &type_name,
+            node,
+            &ctx,
+            CompositeEmitMode::Internal,
+        )?;
     }
     Ok(output)
 }

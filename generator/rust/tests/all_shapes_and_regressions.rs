@@ -718,6 +718,25 @@ fn all_five_targets_render_all_shapes_and_edge_cases() {
                     rendered.contains("pub field_extras:"),
                     "Rust Product with Allow extras must escape wire field named extras"
                 );
+                assert!(
+                    rendered.contains("pub text:String,")
+                        && rendered.contains("pub raw:Option<raw_body_val>,")
+                        && rendered.contains("pub count:Option<rt::BigInt>,")
+                        && rendered.contains("pub tags:Option<Vec<rt::Nullable<String>>>,"),
+                    "Rust Product must project typed fields instead of Option<rt::JsonValue>"
+                );
+                assert!(
+                    rendered.contains("example_item_a(product_reject),"),
+                    "Rust TaggedUnion must project typed branch payloads"
+                );
+                assert!(
+                    rendered.contains("str(String),num(int_std),other(bool),"),
+                    "Rust non-object TaggedUnion must project inline and public branch types"
+                );
+                assert!(
+                    rendered.contains("pub context:super::product_reject,pub input:super::unit_val,"),
+                    "Rust Operation ports must project super::-qualified typed slots"
+                );
             }
             Target::Java(_) => {
                 assert!(artifacts.type_stub.is_none());
@@ -975,4 +994,167 @@ fn python_stub_qualifies_builtins_against_field_name_shadowing() {
     assert!(stub.contains("import builtins as _b"));
     assert!(stub.contains("def list(self) -> _b.str | None: ..."));
     assert!(stub.contains("def items(self) -> _b.list[_b.str] | None: ..."));
+}
+
+#[test]
+fn rust_projects_all_four_slot_modes_and_typed_arrays_without_json_value_collapse() {
+    let source = sample_source();
+    let origin = Origin {
+        source: source.clone(),
+        locator: vec!["op".into()],
+    };
+    let library = TypeSignatureLibrary {
+        schema: "ncoh-type-signatures@1".into(),
+        identity: "regression.rust_slots".into(),
+        revision: "1".into(),
+        profile: rich_profile(),
+        sources: vec![source],
+        provenance: vec![],
+        groups: vec![],
+        annotations: vec![],
+        nodes: vec![
+            TypeNodeInput {
+                id: "item_str".into(),
+                shape: Shape::String(plain_string_spec(None)),
+            },
+            TypeNodeInput {
+                id: "anon_flag".into(),
+                shape: Shape::Boolean(BooleanSpec {
+                    const_value: None,
+                    default_value: None,
+                }),
+            },
+            TypeNodeInput {
+                id: "pub_arr_nullable".into(),
+                shape: Shape::Array(SignatureArray {
+                    item: SignatureElementContract {
+                        type_id: "item_str".into(),
+                        nullable: true,
+                    },
+                    minimum: None,
+                    maximum: None,
+                }),
+            },
+            TypeNodeInput {
+                id: "slot_matrix".into(),
+                shape: Shape::Product(SignatureProduct {
+                    fields: vec![
+                        SignatureField {
+                            wire_name: "req_nonnull".into(),
+                            slot: SignatureSlot {
+                                type_id: "item_str".into(),
+                                required: true,
+                                nullable: false,
+                            },
+                        },
+                        SignatureField {
+                            wire_name: "req_nullable".into(),
+                            slot: SignatureSlot {
+                                type_id: "item_str".into(),
+                                required: true,
+                                nullable: true,
+                            },
+                        },
+                        SignatureField {
+                            wire_name: "opt_nonnull".into(),
+                            slot: SignatureSlot {
+                                type_id: "anon_flag".into(),
+                                required: false,
+                                nullable: false,
+                            },
+                        },
+                        SignatureField {
+                            wire_name: "opt_nullable".into(),
+                            slot: SignatureSlot {
+                                type_id: "anon_flag".into(),
+                                required: false,
+                                nullable: true,
+                            },
+                        },
+                    ],
+                    extras: SignatureExtraMembers::Reject,
+                }),
+            },
+        ],
+        definitions: vec![
+            DefinitionInput {
+                id: "def_item".into(),
+                wire_identity: "ItemStr".into(),
+                shape: SignatureDefinitionShape::Value("item_str".into()),
+            },
+            DefinitionInput {
+                id: "def_arr".into(),
+                wire_identity: "PubArrNullable".into(),
+                shape: SignatureDefinitionShape::Value("pub_arr_nullable".into()),
+            },
+            DefinitionInput {
+                id: "def_matrix".into(),
+                wire_identity: "SlotMatrix".into(),
+                shape: SignatureDefinitionShape::Value("slot_matrix".into()),
+            },
+            DefinitionInput {
+                id: "def_op".into(),
+                wire_identity: "SlotOp".into(),
+                shape: SignatureDefinitionShape::Operation(OperationContract {
+                    effect: EffectPoint::DataOnly,
+                    inputs: vec![
+                        port("a", "item_str", true, false),
+                        port("b", "item_str", true, true),
+                        port("c", "item_str", false, false),
+                        port("d", "item_str", false, true),
+                    ],
+                    outcomes: vec![SignatureOutcome {
+                        id: "ok".into(),
+                        form: OutcomeForm::Success,
+                        cause: OutcomeCause::ValueContract { origin },
+                        value_ports: vec![port("out", "slot_matrix", true, false)],
+                        produced_resources: vec![],
+                    }],
+                }),
+            },
+        ],
+    };
+    let entrypoints = vec![
+        SignatureEntrypoint {
+            identity: "arr".into(),
+            definition: "def_arr".into(),
+        },
+        SignatureEntrypoint {
+            identity: "matrix".into(),
+            definition: "def_matrix".into(),
+        },
+        SignatureEntrypoint {
+            identity: "op".into(),
+            definition: "def_op".into(),
+        },
+    ];
+    let input = assemble_signature_generation(library, None, entrypoints).unwrap();
+    let expected = ExpectedSignatureBasis::of_input(&input);
+    let exchange = encode_signature_generation(&input).unwrap();
+    let options = RenderOptions {
+        demand: None,
+        graph_asset_name: "rust-slots.graph.json.gz".into(),
+    };
+    let rendered = render_signature_exchange(&Target::Rust, &expected, &exchange, &options)
+        .expect("Rust slot matrix should render")
+        .primary_source;
+    assert!(rendered.contains("pub struct pub_arr_nullable(pub Vec<rt::Nullable<item_str>>);"));
+    assert!(rendered.contains("pub req_nonnull:item_str,"));
+    assert!(rendered.contains("pub req_nullable:rt::Nullable<item_str>,"));
+    assert!(rendered.contains("pub opt_nonnull:Option<bool>,"));
+    assert!(rendered.contains("pub opt_nullable:Option<rt::Nullable<bool>>,"));
+    assert!(rendered.contains(
+        "pub struct SlotOpInput {pub a:super::item_str,pub b:rt::Nullable<super::item_str>,pub c:Option<super::item_str>,pub d:Option<rt::Nullable<super::item_str>>,}"
+    ));
+    for line in rendered.lines() {
+        if line.starts_with("#[derive(Debug,Clone,PartialEq)] pub struct ")
+            || line.starts_with("#[derive(Debug,Clone,PartialEq)] pub enum ")
+        {
+            let decl = line.split(" impl ").next().unwrap_or(line);
+            assert!(
+                !decl.contains("rt::JsonValue"),
+                "generated struct/enum must not collapse typed fields to rt::JsonValue: {decl}"
+            );
+        }
+    }
 }

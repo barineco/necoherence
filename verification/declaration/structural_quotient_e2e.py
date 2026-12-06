@@ -1086,9 +1086,13 @@ fn main() {
     let r_open = ref_of(&generation, "pub_open");
 
     let a_val = decode::<rec_alpha>(&cx, r_alpha, r#"{"alpha":"hi","num":5,"blob":"AQID"}"#).unwrap();
+    assert_eq!(a_val.alpha, "hi");
+    assert_eq!(a_val.num, Some(5.into()));
+    assert_eq!(a_val.blob.as_ref().map(|b| b.data.as_slice()), Some(&[1, 2, 3][..]));
     let a_wire = a_val.write_wire(&cx).unwrap();
     assert_eq!(rt::encode_json(&a_wire).unwrap(), r#"{"alpha":"hi","num":5,"blob":"AQID"}"#);
     let a_def = decode_with_defaults::<rec_alpha>(&cx, r_alpha, "{}").unwrap();
+    assert_eq!(a_def.value().alpha, "ok");
     assert_eq!(a_def.encode().unwrap(), r#"{"alpha":"ok"}"#);
     assert!(decode::<rec_alpha>(&cx, r_alpha, r#"{"alpha":"hi","num":50}"#).is_err());
     assert!(decode::<rec_alpha>(&cx, r_alpha, r#"{"beta":"hi"}"#).is_err());
@@ -1131,16 +1135,21 @@ fn main() {
     assert!(decode::<pub_never>(&cx, r_never, "null").is_err());
 
     let open_val = decode::<pub_open>(&cx, r_open, r#"{"id":"main","extra_k":"val"}"#).unwrap();
+    assert_eq!(open_val.id, "main");
     assert!(open_val.write_wire(&cx).is_ok());
+
+    for anon_id in ["anon_str_default", "anon_unused", "anon_str_array", "t1_inner", "t2_inner", "anon_rec_arr", "anon_choice", "anon_box", "anon_pair"] {
+        assert!(matches!(lookup_type(&cx, anon_id), rt::MaterializationLookup::NotMaterialized(_)), "{anon_id} must be NotMaterialized");
+    }
 }
 ''',
         encoding="utf-8",
     )
     run_cmd(["cargo", "run", "--quiet", "--manifest-path", str(rust_dir / "Cargo.toml")], cwd=ROOT)
 
-    for forbidden in ("anon_str_default", "anon_unused", "t1_inner", "anon_rec_arr", "anon_choice"):
+    for forbidden_scalar in ("anon_str_default", "anon_unused", "anon_str_array"):
         (rust_dir / "src/main.rs").write_text(
-            f"#![allow(dead_code)]\nmod generated;\nfn main() {{ let _: Option<generated::{forbidden}> = None; }}\n",
+            f"#![allow(dead_code)]\nmod generated;\nfn main() {{ let _: Option<generated::{forbidden_scalar}> = None; }}\n",
             encoding="utf-8",
         )
         res = run_cmd(
@@ -1149,7 +1158,20 @@ fn main() {
             expect_ok=False,
         )
         if res.returncode == 0:
-            raise RuntimeError(f"Rust negative check unexpectedly compiled anonymous type {forbidden}")
+            raise RuntimeError(f"Rust negative check unexpectedly compiled anonymous scalar/array type {forbidden_scalar}")
+
+    for anon_composite in ("t1_inner", "t2_inner", "anon_rec_arr", "anon_choice", "anon_box", "anon_pair"):
+        (rust_dir / "src/main.rs").write_text(
+            f"#![allow(dead_code)]\nmod generated;\nfn assert_wire<T: generated::WireValue>() {{}}\nfn main() {{ assert_wire::<generated::{anon_composite}>(); }}\n",
+            encoding="utf-8",
+        )
+        res = run_cmd(
+            ["cargo", "check", "--quiet", "--manifest-path", str(rust_dir / "Cargo.toml")],
+            cwd=ROOT,
+            expect_ok=False,
+        )
+        if res.returncode == 0:
+            raise RuntimeError(f"Rust negative check unexpectedly allowed WireValue for anonymous composite {anon_composite}")
 
 
 def verify_gleam(source_path: Path, scratch_in_root: Path, expected_text: str, exchange_text: str) -> None:
