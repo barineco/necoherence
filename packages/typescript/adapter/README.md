@@ -33,7 +33,6 @@
 収録されているプリセットは、シグネチャ用のデータモデル宣言です。呼び出し元は、信頼できるバイト列、期待する参照識別子、出典を照合した上で、`checkLibrary` を呼び出してライブラリを検証します。
 
 ```typescript
-import { Buffer } from "node:buffer";
 import { semanticSignatures as S, semanticValues as V } from "necoherence";
 
 function decide(
@@ -41,7 +40,10 @@ function decide(
   trusted: Uint8Array, input: Uint8Array, library: S.TypeSignatureLibrary,
   typeId: string, value: V.ExactJson,
 ): V.ValidatedValue {
-  V.requireEvidence(Buffer.from(trusted).equals(Buffer.from(input)), "profile bytes");
+  V.requireEvidence(
+    trusted.length === input.length && trusted.every((b, i) => b === input[i]),
+    "profile bytes",
+  );
   const text = new TextDecoder("utf-8", { fatal: true }).decode(input);
   const profile = JSON.parse(text) as S.ValueSemanticProfile;
   V.requireEvidence(V.same(profile.reference, expected), "profile reference");

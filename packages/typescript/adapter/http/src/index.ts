@@ -129,7 +129,7 @@ const defaultFetch: FetchLike = async (target, options) => {
     signal: options.signal as AbortSignal,
   };
   if (options.body.length > 0) {
-    init.body = options.body;
+    init.body = new Uint8Array(options.body);
   }
   const response = await globalThis.fetch(target, init);
   return {

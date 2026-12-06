@@ -1,5 +1,12 @@
 {
   "extends": "./tsconfig.json",
-  "compilerOptions": { "declaration": true, "outDir": "dist", "rootDir": "src" },
+  "compilerOptions": {
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "types": [],
+    "skipLibCheck": false,
+    "declaration": true,
+    "outDir": "dist",
+    "rootDir": "src"
+  },
   "include": ["src"]
 }
