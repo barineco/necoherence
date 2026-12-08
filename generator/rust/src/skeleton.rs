@@ -795,7 +795,10 @@ mod tests {
         ValueSemanticProfile,
     };
 
-    fn test_library(nodes: Vec<TypeNodeInput>, definitions: Vec<DefinitionInput>) -> TypeSignatureLibrary {
+    fn test_library(
+        nodes: Vec<TypeNodeInput>,
+        definitions: Vec<DefinitionInput>,
+    ) -> TypeSignatureLibrary {
         let reference = ProfileRef {
             identity: "skeleton-unit-profile".into(),
             revision: "1".into(),

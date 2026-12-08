@@ -8,13 +8,13 @@ use necoherence_composition_solver::composition_search::derive;
 use necoherence::semantic_exchange::{decode_signature_generation, decode_signature_problem, encode_signature_generation};
 use necoherence_composition_solver::document::signature_composition_from_native;
 use necoherence::signature_admission::{admit_signature_generation, assemble_signature_generation};
-use necoherence::type_signatures::SignatureDefinitionShape;
+use necoherence::type_signatures::{ExpectedSignatureBasis, SignatureDefinitionShape};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let text = std::fs::read_to_string(std::env::args().nth(2).ok_or("exchange path required")?)?;
     let wire: serde_json::Value = serde_json::from_str(&text)?;
     let input = decode_signature_generation(&text)?;
-    let expected = input.basis.clone();
+    let expected = ExpectedSignatureBasis::of_input(&input);
     let checked = admit_signature_generation(&expected, input.clone())?;
     if std::env::args().nth(1).as_deref() == Some("verify") {
         writeln!(io::stdout().lock(), "{}", encode_signature_generation(&input)?)?;

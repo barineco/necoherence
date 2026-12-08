@@ -61,15 +61,14 @@ class RunnerObservation:
 
 def runner_specs() -> tuple[RunnerSpec, ...]:
     lean_binary = LEAN_DIR / ".lake" / "build" / "bin" / "network_effect_runner"
-    if lean_binary.exists():
-        lean_spec = RunnerSpec("lean", (str(lean_binary),), ROOT, (lean_binary,))
-    else:
-        lean_spec = RunnerSpec(
-            "lean",
-            ("lake", "exe", "network_effect_runner"),
-            LEAN_DIR,
-            (LEAN_DIR / "NecoherenceVerification/NetworkEffectRunner.lean",),
-        )
+    lean_spec = RunnerSpec(
+        "lean",
+        (str(lean_binary),),
+        ROOT,
+        (lean_binary,),
+        ("lake", "build", "network_effect_runner"),
+        LEAN_DIR,
+    )
     java_home = os.environ.get("JAVA_HOME")
     java = str(Path(java_home) / "bin/java") if java_home else "java"
     return (
@@ -472,8 +471,8 @@ def _stateful_invocations(spec: RunnerSpec) -> list[tuple[str, dict[str, Any]]]:
 def run_differential(*, full: bool = False, limit: int | None = None, include_mock: bool = False) -> dict[str, Any]:
     specs = runner_specs()
     unavailable_results: dict[str, RunnerObservation] = {}
-    prepared_specs: list[RunnerSpec] = [specs[0]]
-    for spec in specs[1:]:
+    prepared_specs: list[RunnerSpec] = []
+    for spec in specs:
         try:
             resolved, prepared = prepare_runner(spec)
         except subprocess.TimeoutExpired as exc:
@@ -514,6 +513,9 @@ def run_differential(*, full: bool = False, limit: int | None = None, include_mo
             invocations.append(
                 ("clock-basis-limit", clock_invocation, ("clock-basis-limit",))
             )
+        reference_unavailable = unavailable_results.get(runner_list[0].name)
+        if reference_unavailable is not None:
+            raise RuntimeError(f"Lean reference unavailable: {reference_unavailable.observation}")
         for domain, invocation in _stateful_invocations(runner_list[0]):
             coverage = ["stateful"]
             if "reverse-order" in domain:
@@ -555,7 +557,9 @@ def run_differential(*, full: bool = False, limit: int | None = None, include_mo
             coverage_domain_counts[coverage_domain] = (
                 coverage_domain_counts.get(coverage_domain, 0) + 1
             )
-        reference = invoke(runner_list[0], invocation)
+        reference = unavailable_results.get(runner_list[0].name)
+        if reference is None:
+            reference = invoke(runner_list[0], invocation)
         if not reference.available:
             unavailable.add(reference.lane)
         result_tag = str(reference.observation.get("result"))

@@ -2368,12 +2368,7 @@ fn accepted_rust_2021_keyword_fields_and_nonkeywords_compile() {
          assert_eq!(read_checked::<keyword_product>(&context, wire).unwrap(),value);\
          let _=EffectInput{{{members}}};let _=EffectOutcome0{{{members}}};prefixed_control::exercise();}}"
     );
-    run_field_consumer(
-        "all-keywords",
-        &source,
-        &rendered.compressed_graph,
-        &runner,
-    );
+    run_field_consumer("all-keywords", &source, &rendered.compressed_graph, &runner);
 }
 fn single_output_problem(
     declaration: &TypeSignatureLibrary,

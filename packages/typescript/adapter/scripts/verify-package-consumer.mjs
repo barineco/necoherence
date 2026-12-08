@@ -76,7 +76,7 @@ try {
       "--no-audit",
       "--no-fund",
       "--no-package-lock",
-      "--offline",
+      "--prefer-offline",
       tarballPath,
     ],
     consumerDirectory

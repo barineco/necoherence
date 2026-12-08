@@ -1029,8 +1029,10 @@ fn heterogeneous_mutual_recursion_and_public_alias_to_anon_render_across_all_fiv
                 assert!(rendered.contains("pub back:Option<t2_outer>,"));
                 assert!(!rendered.contains("impl WireValue for t1_inner"));
                 assert!(!rendered.contains("impl WireValue for t2_inner"));
-                assert!(rendered.contains("impl t1_inner { #[allow(dead_code)] fn _write_wire_internal"));
-                assert!(rendered.contains("impl t2_inner { #[allow(dead_code)] fn _write_wire_internal"));
+                assert!(rendered
+                    .contains("impl t1_inner { #[allow(dead_code)] fn _write_wire_internal"));
+                assert!(rendered
+                    .contains("impl t2_inner { #[allow(dead_code)] fn _write_wire_internal"));
             }
             Target::Python => {
                 let stub = artifacts.type_stub.as_deref().unwrap();
@@ -1197,7 +1199,8 @@ fn rust_boxes_public_and_private_alias_mediated_cycles_and_keeps_anon_composites
         .unwrap()
         .primary_source;
     assert!(rendered.contains("pub struct pub_alias_rec {pub back:Option<Box<pub_alias_rec>>,}"));
-    assert!(rendered.contains("pub struct priv_alias_parent {pub back:Option<Box<priv_alias_parent>>,}"));
+    assert!(rendered
+        .contains("pub struct priv_alias_parent {pub back:Option<Box<priv_alias_parent>>,}"));
     assert!(!rendered.contains("impl WireValue for anon_alias_only_rec"));
     assert!(!rendered.contains("pub struct priv_alias_to_parent"));
 }

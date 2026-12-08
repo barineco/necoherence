@@ -734,7 +734,8 @@ fn all_five_targets_render_all_shapes_and_edge_cases() {
                     "Rust non-object TaggedUnion must project inline and public branch types"
                 );
                 assert!(
-                    rendered.contains("pub context:super::product_reject,pub input:super::unit_val,"),
+                    rendered
+                        .contains("pub context:super::product_reject,pub input:super::unit_val,"),
                     "Rust Operation ports must project super::-qualified typed slots"
                 );
             }

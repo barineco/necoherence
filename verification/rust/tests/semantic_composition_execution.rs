@@ -1677,7 +1677,9 @@ fn main(){
 #[test]
 fn generated_code_does_not_scan_graph_nodes_per_validation() {
     let generated = render_admitted(&validate_generation());
-    assert!(!generated.primary_source.contains("graph.nodes.iter().find("));
+    assert!(!generated
+        .primary_source
+        .contains("graph.nodes.iter().find("));
     assert!(!generated.primary_source.contains("self.graph.nodes.iter()"));
 }
 

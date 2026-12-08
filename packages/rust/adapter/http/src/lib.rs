@@ -173,12 +173,20 @@ impl Execution {
     }
 
     fn transition(&self, next: impl Fn(Lifecycle) -> Option<Lifecycle>) -> Option<Lifecycle> {
-        self.lifecycle
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |raw| {
-                next(Lifecycle::from_raw(raw)).map(|state| state as u8)
-            })
-            .ok()
-            .map(Lifecycle::from_raw)
+        let mut raw = self.lifecycle.load(Ordering::SeqCst);
+        loop {
+            let current = Lifecycle::from_raw(raw);
+            let target = next(current)?;
+            match self.lifecycle.compare_exchange_weak(
+                raw,
+                target as u8,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Some(current),
+                Err(observed) => raw = observed,
+            }
+        }
     }
 
     fn is_running(&self) -> bool {

@@ -618,18 +618,16 @@ fn composition_generation_does_not_check_unused_undefined_meaning() {
     .is_err());
     let document = encode_signature_generation(&input).unwrap();
     assert!(!render_admitted(&input).is_empty());
-    assert!(
-        necoherence_generator::renderer::render_signature_exchange(
-            &necoherence_generator::renderer::Target::Rust,
-            &necoherence::type_signatures::ExpectedSignatureBasis::of_input(&input),
-            &document,
-            &necoherence_generator::renderer::RenderOptions {
-                demand: None,
-                graph_asset_name: "merge.graph.json.gz".into(),
-            },
-        )
-        .is_ok()
-    );
+    assert!(necoherence_generator::renderer::render_signature_exchange(
+        &necoherence_generator::renderer::Target::Rust,
+        &necoherence::type_signatures::ExpectedSignatureBasis::of_input(&input),
+        &document,
+        &necoherence_generator::renderer::RenderOptions {
+            demand: None,
+            graph_asset_name: "merge.graph.json.gz".into(),
+        },
+    )
+    .is_ok());
 }
 
 #[test]

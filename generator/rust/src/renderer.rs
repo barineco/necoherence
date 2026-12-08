@@ -524,17 +524,30 @@ fn unique_identifier(used: &mut std::collections::HashSet<String>, base: String)
 }
 
 enum ProjectedType {
-    PublicNamed { rust_type: String },
-    AnonComposite { rust_type: String },
+    PublicNamed {
+        rust_type: String,
+    },
+    AnonComposite {
+        rust_type: String,
+    },
     Boolean,
-    Integer { domain: Option<String> },
+    Integer {
+        domain: Option<String>,
+    },
     Decimal,
-    String { wrapper: Option<String> },
+    String {
+        wrapper: Option<String>,
+    },
     Bytes,
     Unit,
     Unknown,
-    Sealed { tag: String },
-    Array { nullable: bool, item: Box<ProjectedType> },
+    Sealed {
+        tag: String,
+    },
+    Array {
+        nullable: bool,
+        item: Box<ProjectedType>,
+    },
 }
 
 impl ProjectedType {
@@ -600,7 +613,10 @@ impl ProjectedType {
             }
             Self::Boolean => format!("Ok(rt::JsonValue::Bool(*({val})))"),
             Self::Integer { domain } => {
-                format!("rt::integer_encode(cx.profile,{:?},{val})", domain.as_deref())
+                format!(
+                    "rt::integer_encode(cx.profile,{:?},{val})",
+                    domain.as_deref()
+                )
             }
             Self::Decimal => format!("Ok(rt::JsonValue::Dec(({val}).clone()))"),
             Self::String { wrapper } => {
@@ -627,11 +643,7 @@ impl ProjectedType {
 
     fn slot_type(&self, required: bool, nullable: bool, boxed: bool) -> String {
         let base = self.rust_type();
-        let boxed_ty = if boxed {
-            format!("Box<{base}>")
-        } else {
-            base
-        };
+        let boxed_ty = if boxed { format!("Box<{base}>") } else { base };
         let nullable_ty = if nullable {
             format!("rt::Nullable<{boxed_ty}>")
         } else {
@@ -644,7 +656,13 @@ impl ProjectedType {
         }
     }
 
-    fn slot_read_expr(&self, slot_expr: &str, required: bool, nullable: bool, boxed: bool) -> String {
+    fn slot_read_expr(
+        &self,
+        slot_expr: &str,
+        required: bool,
+        nullable: bool,
+        boxed: bool,
+    ) -> String {
         let item_read = if boxed {
             format!("{}.map(Box::new)", self.read_expr("v"))
         } else {
@@ -704,7 +722,10 @@ impl ProjectedType {
 fn resolve_raw_type<'a>(
     raw_id: &'a str,
     table: &'a crate::skeleton::SkeletonTable,
-    node_by_id: &std::collections::HashMap<&'a str, &'a necoherence::type_signatures::TypeNodeInput>,
+    node_by_id: &std::collections::HashMap<
+        &'a str,
+        &'a necoherence::type_signatures::TypeNodeInput,
+    >,
     type_prefix: &str,
     visiting: &mut std::collections::HashSet<&'a str>,
 ) -> Result<ProjectedType, RenderFailure> {
@@ -747,7 +768,8 @@ fn resolve_raw_type<'a>(
         Shape::Unknown(_) => ProjectedType::Unknown,
         Shape::Sealed { tag, .. } => ProjectedType::Sealed { tag: tag.clone() },
         Shape::Array(spec) => {
-            let item = resolve_raw_type(&spec.item.type_id, table, node_by_id, type_prefix, visiting)?;
+            let item =
+                resolve_raw_type(&spec.item.type_id, table, node_by_id, type_prefix, visiting)?;
             ProjectedType::Array {
                 nullable: spec.item.nullable,
                 item: Box::new(item),
@@ -951,8 +973,7 @@ fn emit_composite_impl(
 
 struct RustRenderContext<'a> {
     table: &'a crate::skeleton::SkeletonTable,
-    node_by_id:
-        std::collections::HashMap<&'a str, &'a necoherence::type_signatures::TypeNodeInput>,
+    node_by_id: std::collections::HashMap<&'a str, &'a necoherence::type_signatures::TypeNodeInput>,
     tag_key: Option<&'a str>,
 }
 
@@ -1006,8 +1027,7 @@ fn render_composite_node(
                     "",
                     &mut std::collections::HashSet::new(),
                 )?;
-                let slot_ty =
-                    projected.slot_type(field.slot.required, field.slot.nullable, boxed);
+                let slot_ty = projected.slot_type(field.slot.required, field.slot.nullable, boxed);
                 output.push_str(&format!("pub {native}:{slot_ty},"));
                 let write_expr = projected.slot_write_expr(
                     &format!("self.{native}"),
@@ -1083,7 +1103,10 @@ fn render_composite_node(
                     item.write_expr("v")
                 )
             } else {
-                format!("_skel_write_array_with(&self.0,|v|{})", item.write_expr("v"))
+                format!(
+                    "_skel_write_array_with(&self.0,|v|{})",
+                    item.write_expr("v")
+                )
             };
             let read_body = if spec.item.nullable {
                 format!(
@@ -1110,9 +1133,7 @@ fn render_composite_node(
             ));
             let mut write_arms = Vec::with_capacity(spec.branches.len());
             let mut read_arms = Vec::with_capacity(spec.branches.len());
-            for (pos, (branch, variant)) in
-                spec.branches.iter().zip(&variant_names).enumerate()
-            {
+            for (pos, (branch, variant)) in spec.branches.iter().zip(&variant_names).enumerate() {
                 let boxed = table.needs_box(parent_raw_id, &branch.target);
                 let projected = resolve_raw_type(
                     &branch.target,

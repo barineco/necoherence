@@ -71,6 +71,39 @@ class DifferentialReference(unittest.TestCase):
         self.assertEqual(report["unavailableLanes"], ["lean"])
         self.assertEqual(differential_exit(report), 1)
 
+    def test_lean_prepare_failure_preserves_reason_without_invoking(self) -> None:
+        specs = tuple(
+            differential.RunnerSpec(name, ("true",), Path("."))
+            for name in ("lean", "python")
+        )
+        failure = differential.RunnerObservation(
+            "lean",
+            False,
+            {"result": "LaneRunnerUnavailable", "lane": "lean", "reason": "PrepareExit:1"},
+        )
+
+        def prepare(spec):
+            return (spec, failure if spec.name == "lean" else None)
+
+        def invoke(spec, invocation, timeout=30.0):
+            if spec.name == "lean":
+                raise AssertionError("lean invoke should not run after prepare failure")
+            return differential.RunnerObservation(spec.name, True, {"result": "Accepted"})
+
+        with mock.patch.object(differential, "runner_specs", return_value=specs), \
+                mock.patch.object(differential, "prepare_runner", side_effect=prepare), \
+                mock.patch.object(differential, "invoke", side_effect=invoke):
+            report = differential.run_differential(full=False, limit=1)
+        self.assertEqual(report["unavailableLanes"], ["lean"])
+        self.assertEqual(report["observations"][0]["reference"]["reason"], "PrepareExit:1")
+        self.assertEqual(differential_exit(report), 1)
+
+        with mock.patch.object(differential, "runner_specs", return_value=specs), \
+                mock.patch.object(differential, "prepare_runner", side_effect=prepare), \
+                mock.patch.object(differential, "invoke", side_effect=invoke):
+            with self.assertRaisesRegex(RuntimeError, "PrepareExit:1"):
+                differential.run_differential(full=True, limit=1)
+
 
 class HostFailureMatrixExit(unittest.TestCase):
     def test_every_lane_available_exits_zero(self) -> None:

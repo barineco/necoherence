@@ -1531,18 +1531,12 @@ public final class SemanticComposition {
 
     /** Checks operation-specific constraints during preparation. */
     @FunctionalInterface
-    /**
-     * Java representation of the Lean OperationChecker definition.
-     */
     public interface OperationChecker {
         Optional<CompositionInputFailure> check(FunctionSignature function, DefinitionRef definition);
     }
 
     /** Returns the meaning obligations contributed by an operation. */
     @FunctionalInterface
-    /**
-     * Java representation of the Lean OperationMeaning definition.
-     */
     public interface OperationMeaning {
         List<WireValue> obligations(FunctionSignature function, DefinitionRef definition);
     }
@@ -1588,7 +1582,6 @@ public final class SemanticComposition {
         public necoherence.semantic.SemanticValues.Context valueContext() { return valueContext; }
         /** @return the validated composition input */
         public CompositionInput input() { return input; }
-        /** @return the operation checker used during validation */
         /** @return the operation meaning provider */
         public OperationMeaning operationMeaning() { return operationMeaning; }
         /** @return the checked empty-type closure */
